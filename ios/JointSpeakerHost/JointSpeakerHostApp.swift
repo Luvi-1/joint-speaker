@@ -257,6 +257,25 @@ private struct HostView: View {
                 if let note = room.playAlongNote ?? room.hostSpeaker?.callPathNote {
                     detail(note)
                 }
+                if let host = room.hostSpeaker {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("This iPhone’s timing")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Text("\(Int(room.hostNudgeMs.rounded())) ms")
+                                .font(.caption.monospacedDigit())
+                            if Int(room.hostNudgeMs.rounded()) != 0 {
+                                Button("Reset") { room.hostNudgeMs = 0 }
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        Slider(value: $room.hostNudgeMs, in: -150 ... 150, step: 2)
+                            .accessibilityLabel("This iPhone’s timing")
+                        detail("Slide right if this iPhone sounds late next to the guests.")
+                        if let info = host.callPathInfo { detail(info) }
+                    }
+                }
             }
 
             streamControls
@@ -423,7 +442,11 @@ private struct HostView: View {
                 detail("Ultra-low-latency 10 ms Opus active.")
             }
 
-            detail(room.hostSpeaker != nil
+            if let delay = room.partyDelayMs {
+                detail("Party delay \(delay) ms")
+            }
+
+            detail(room.hostSpeaker?.connected == true && room.hostSpeaker?.liveOn == true
                 ? "This iPhone plays in step with the guests. The streaming app’s own sound is turned down."
                 : "Tip: Turn down this iPhone’s volume if guest speakers are nearby.")
 

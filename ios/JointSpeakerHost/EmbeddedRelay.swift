@@ -102,6 +102,8 @@ final class EmbeddedRelay: @unchecked Sendable {
         var startedAt: Double = 0
         var delay: Double = EmbeddedRelay.iphoneStartDelayMs
         var ramp: RampState?
+        /// The host plays along, so every phone keeps the shared deadline, even with one guest.
+        var shared = false
     }
 
     private final class Room {
@@ -216,7 +218,7 @@ final class EmbeddedRelay: @unchecked Sendable {
 
     // MARK: - Direct Host In-Memory Controls
 
-    func startDirectLive() {
+    func startDirectLive(shared: Bool) {
         queue.async { [weak self] in
             guard let self, !self.stopped, let room = self.rooms[self.primaryRoomCode] else { return }
             let now = LiveAudio.monotonicMs
@@ -228,10 +230,26 @@ final class EmbeddedRelay: @unchecked Sendable {
                 transport: "ws-opus",
                 startedAt: now,
                 delay: Self.iphoneStartDelayMs,
-                ramp: nil
+                ramp: nil,
+                shared: shared
             )
             self.broadcastStateOnQueue(room)
         }
+    }
+
+    func setShared(_ shared: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, let room = self.rooms[self.primaryRoomCode],
+                room.live.on, room.live.shared != shared
+            else { return }
+            room.live.shared = shared
+            self.broadcastStateOnQueue(room)
+        }
+    }
+
+    /// The party delay every phone plays at, while live.
+    func currentLiveDelay() -> Double? {
+        queue.sync { rooms[primaryRoomCode].flatMap { $0.live.on ? $0.live.delay : nil } }
     }
 
     func stopDirectLive() {
@@ -1342,8 +1360,7 @@ final class EmbeddedRelay: @unchecked Sendable {
                 liveObj["direct"] = true
                 liveObj["audioTrack"] = room.directHostActive
             }
-            // The host plays along, so every phone keeps the shared deadline, even with one guest.
-            if Self.hasHostSpeaker(room) { liveObj["shared"] = true }
+            if room.live.shared { liveObj["shared"] = true }
             if let transport = room.live.transport { liveObj["transport"] = transport }
             liveObj["startedAt"] = room.live.startedAt
             liveObj["delay"] = room.live.delay
@@ -1439,10 +1456,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             "nudge": client.nudge,
             "directUdp": client.directUdp,
         ]
-    }
-
-    private static func hasHostSpeaker(_ room: Room) -> Bool {
-        room.listeners.values.contains { $0.hostSpeaker && !$0.closed }
     }
 
     private static func isLoopback(_ connection: NWConnection) -> Bool {

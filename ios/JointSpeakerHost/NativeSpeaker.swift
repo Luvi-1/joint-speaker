@@ -60,6 +60,8 @@ final class NativeSpeaker {
     private let callPath: Bool
     /// Set when the call path couldn't keep Spotify quiet on this iPhone.
     private(set) var callPathNote: String?
+    /// What iOS reports for the call path, to check its timing against.
+    private(set) var callPathInfo: String?
     private let clientId = UUID().uuidString.lowercased()
     @ObservationIgnored let renderCore = RealtimeRenderCore()
     @ObservationIgnored private var audioPipeline: AudioReceivePipeline!
@@ -732,6 +734,7 @@ final class NativeSpeaker {
             // Headless environment without audio hardware: decode pipeline still runs cleanly.
             engine = nil
             liveSourceNode = nil
+            if callPath { self.error = "Couldn’t start the call sound path: \(error.localizedDescription)" }
         }
     }
 
@@ -792,6 +795,12 @@ final class NativeSpeaker {
         let lat = AVAudioSession.sharedInstance().outputLatency * 1_000.0
         if lat.isFinite, lat >= 0 {
             cachedOutputLatencyMs = lat
+        }
+        if callPath {
+            let session = AVAudioSession.sharedInstance()
+            callPathInfo = String(
+                format: "Call path: %.0f kHz · %.0f ms buffer · %.0f ms output",
+                session.sampleRate / 1_000, session.ioBufferDuration * 1_000, lat)
         }
         #else
         cachedOutputLatencyMs = 10.0

@@ -47,9 +47,18 @@ final class HostRoom: NSObject {
             if playAlong { startHostSpeaker() } else { stopHostSpeaker() }
         }
     }
+    /// Timing for this iPhone's own speaker (+ = play earlier), like a guest's.
+    var hostNudgeMs: Double = UserDefaults.standard.double(forKey: "hostSpeakerNudgeMs") {
+        didSet {
+            UserDefaults.standard.set(hostNudgeMs, forKey: "hostSpeakerNudgeMs")
+            hostSpeaker?.nudgeMs = hostNudgeMs
+        }
+    }
     /// The call-path player, an ordinary listener of this iPhone's own party.
     private(set) var hostSpeaker: NativeSpeaker?
     private(set) var playAlongNote: String?
+    /// The shared delay every phone plays at, while streaming.
+    private(set) var partyDelayMs: Int?
 
     var invite: URL? {
         guard let address, let code else { return nil }
@@ -776,17 +785,20 @@ final class HostRoom: NSObject {
         else { return }
         let speaker = NativeSpeaker(callPath: true)
         speaker.speakerName = "This iPhone"
+        speaker.nudgeMs = hostNudgeMs
         hostSpeaker = speaker
         playAlongNote = nil
         silentTicks = 0
+        embeddedRelay?.setShared(true)
         hostSpeakerTask = Task { [weak self] in
             // The call path can't run without microphone permission, though the mic's sound is never used.
             guard await AVAudioApplication.requestRecordPermission() else {
                 self?.stopHostSpeaker(note: "Allow the microphone for Joint Speaker in Settings to play along on this iPhone.")
                 return
             }
-            _ = await CallPathVolume.quietOtherApps()
+            let quieted = await CallPathVolume.quietOtherApps()
             guard let self, !Task.isCancelled, self.hostSpeaker === speaker else { return }
+            if !quieted { self.playAlongNote = "iOS didn’t let the app turn the media volume down, so the streaming app’s own sound stays loud." }
             speaker.join(addressOrInvite: "127.0.0.1:\(directPort)", roomCode: code)
         }
     }
@@ -797,6 +809,7 @@ final class HostRoom: NSObject {
         playAlongNote = note
         guard let speaker = hostSpeaker else { return }
         hostSpeaker = nil
+        embeddedRelay?.setShared(false)
         speaker.leave()
         Task { await CallPathVolume.restore() }
     }
@@ -804,6 +817,10 @@ final class HostRoom: NSObject {
     /// Udit's safety net: if the capture goes silent while another app plays,
     /// the low volume or the call path may be to blame, so stop playing along.
     private func watchPlayAlong() {
+        if let failure = hostSpeaker?.error {
+            stopHostSpeaker(note: "Stopped playing along on this iPhone. \(failure)")
+            return
+        }
         guard hostSpeaker != nil, !hasAudio, AVAudioSession.sharedInstance().isOtherAudioPlaying else {
             silentTicks = 0
             return
@@ -1020,7 +1037,7 @@ final class HostRoom: NSObject {
             }
             let relayState = AudioRelayState(clockOffset: 0, useOpus: true)
             audioRelayState = relayState
-            directRelay.startDirectLive()
+            directRelay.startDirectLive(shared: playAlong)
             captureState = .sharing
             usingOpus = true
             startHostSpeaker()
@@ -1031,6 +1048,7 @@ final class HostRoom: NSObject {
                 while let self, !Task.isCancelled, self.captureState == .sharing {
                     let now = LiveAudio.monotonicMs
                     self.hasAudio = now - self.lastAudibleMs < 2_500
+                    self.partyDelayMs = directRelay.currentLiveDelay().map { Int($0.rounded()) }
                     self.watchPlayAlong()
                     try? await Task.sleep(for: .milliseconds(500))
                 }
