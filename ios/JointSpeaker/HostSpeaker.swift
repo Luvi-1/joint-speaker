@@ -17,7 +17,9 @@ import os
 ///      and plays the party's sound at the call volume (see silenceOtherApps).
 ///      The broadcast still receives Spotify's sound at full level.
 ///   2. While a voice-chat path is running, iOS also turns other apps' sound
-///      down ("ducking"), which quietens Spotify further.
+///      down ("ducking"). That reaches the broadcast too and made every guest
+///      quieter, so ducking is kept at its lightest; the low ordinary volume
+///      already silences Spotify here.
 ///   3. Screen broadcasts don't record call audio, so what this iPhone plays
 ///      should not be streamed back to the party as an echo.
 /// None of this is documented behaviour, so it sits behind a switch, watches
@@ -199,15 +201,16 @@ actor HostSpeaker {
   }
 
   /// Step two, once the call path runs: "the volume" is now the call volume.
-  /// Set it to what the ordinary volume was, so the party is as loud here as
-  /// the person had their iPhone.
+  /// The call path plays quieter than music does, so it goes to full volume.
+  /// (If iOS keeps one volume for both, full would bring Spotify's early sound
+  /// back too, so then it gets what the ordinary volume was.)
   private func raiseOwnVolume() async {
     guard quietened else { return }
     try? await Task.sleep(for: .milliseconds(250))  // iOS reports the new path's volume a moment later
     let found = SystemVolume.now
     // If the call path has its own volume, it isn't the tiny one just set.
     separateVolumes = abs(found - quietVolume) > 0.04
-    let wanted = max(0.5, UserDefaults.standard.float(forKey: Self.savedVolumeKey))
+    let wanted = separateVolumes == true ? 1 : max(0.5, UserDefaults.standard.float(forKey: Self.savedVolumeKey))
     let result = await SystemVolume.shared.set(wanted)
     board.log("volume: call-path volume \(found) -> \(result.now) (\(result.ok ? "ok" : "iOS did NOT take it")). \(separateVolumes == true ? "iOS keeps the two volumes apart: Spotify stays quiet." : "The two volumes look like ONE: Spotify is only turned down by iOS, not silenced.")")
   }
@@ -397,9 +400,9 @@ actor HostSpeaker {
     input.isVoiceProcessingAGCEnabled = false
     input.isVoiceProcessingInputMuted = true  // the microphone's sound is never used
     input.isVoiceProcessingBypassed = alwaysBypass
-    // Turn other apps (Spotify) down as far as iOS allows, all the time.
+    // Duck other apps as little as iOS allows: ducking quietens the broadcast, so every guest.
     input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-      enableAdvancedDucking: false, duckingLevel: .max)
+      enableAdvancedDucking: false, duckingLevel: .min)
 
     let hardware = engine.outputNode.inputFormat(forBus: 0)
     let rate = hardware.sampleRate > 0 ? hardware.sampleRate : session.sampleRate
