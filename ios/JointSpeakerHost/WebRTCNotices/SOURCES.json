@@ -1,0 +1,62 @@
+[
+  {
+    "name": "libdatachannel",
+    "path": ".",
+    "version": "v0.24.6",
+    "commit": "6b1e2e620f1e37f0eafeee702eaea0043cb305fd",
+    "sourceURL": "https://github.com/paullouisageneau/libdatachannel/tree/6b1e2e620f1e37f0eafeee702eaea0043cb305fd",
+    "license": "MPL-2.0",
+    "licenseFile": "LICENSE",
+    "modified": false
+  },
+  {
+    "name": "libjuice",
+    "path": "deps/libjuice",
+    "version": "v1.7.4",
+    "commit": "b89c792e3612faf2f12cf35bcc56857313a06be3",
+    "sourceURL": "https://github.com/paullouisageneau/libjuice/tree/b89c792e3612faf2f12cf35bcc56857313a06be3",
+    "license": "MPL-2.0",
+    "licenseFile": "LICENSE",
+    "modified": false
+  },
+  {
+    "name": "libSRTP",
+    "path": "deps/libsrtp",
+    "version": "24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5",
+    "commit": "24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5",
+    "sourceURL": "https://github.com/cisco/libsrtp/tree/24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5",
+    "license": "BSD-3-Clause",
+    "licenseFile": "LICENSE",
+    "modified": false
+  },
+  {
+    "name": "usrsctp",
+    "path": "deps/usrsctp",
+    "version": "fec583d54493f879d2ae44a743423bf8a04371ab",
+    "commit": "fec583d54493f879d2ae44a743423bf8a04371ab",
+    "sourceURL": "https://github.com/paullouisageneau/usrsctp/tree/fec583d54493f879d2ae44a743423bf8a04371ab",
+    "license": "BSD-3-Clause",
+    "licenseFile": "LICENSE.md",
+    "modified": false
+  },
+  {
+    "name": "plog",
+    "path": "deps/plog",
+    "version": "94899e0b926ac1b0f4750bfbd495167b4a6ae9ef",
+    "commit": "94899e0b926ac1b0f4750bfbd495167b4a6ae9ef",
+    "sourceURL": "https://github.com/SergiusTheBest/plog/tree/94899e0b926ac1b0f4750bfbd495167b4a6ae9ef",
+    "license": "MIT",
+    "licenseFile": "LICENSE",
+    "modified": false
+  },
+  {
+    "name": "nlohmann/json",
+    "path": "deps/json",
+    "version": "55f93686c01528224f448c19128836e7df245f72",
+    "commit": "55f93686c01528224f448c19128836e7df245f72",
+    "sourceURL": "https://github.com/nlohmann/json/tree/55f93686c01528224f448c19128836e7df245f72",
+    "license": "MIT",
+    "licenseFile": "LICENSE.MIT",
+    "modified": false
+  }
+]

@@ -1,0 +1,55 @@
+Source availability and third-party notices
+
+This distribution contains libdatachannel and the components listed below.
+The MPL-2.0 source for libdatachannel and libjuice is available under MPL-2.0.
+Obtain the exact source from the commit URLs below or libdatachannel-sources.zip
+attached to the same GitHub Release as this XCFramework:
+https://github.com/HaishinKit/libdatachannel-xcframework/releases
+The source ZIP includes all pinned submodules, original notices and upstream build files.
+No upstream source modifications were made for this distribution.
+
+libdatachannel (MPL-2.0)
+Version/revision: v0.24.6
+Commit: 6b1e2e620f1e37f0eafeee702eaea0043cb305fd
+Source: https://github.com/paullouisageneau/libdatachannel/tree/6b1e2e620f1e37f0eafeee702eaea0043cb305fd
+Local modifications: none
+
+libjuice (MPL-2.0)
+Version/revision: v1.7.4
+Commit: b89c792e3612faf2f12cf35bcc56857313a06be3
+Source: https://github.com/paullouisageneau/libjuice/tree/b89c792e3612faf2f12cf35bcc56857313a06be3
+Local modifications: none
+
+libSRTP (BSD-3-Clause)
+Version/revision: 24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5
+Commit: 24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5
+Source: https://github.com/cisco/libsrtp/tree/24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5
+Local modifications: none
+
+usrsctp (BSD-3-Clause)
+Version/revision: fec583d54493f879d2ae44a743423bf8a04371ab
+Commit: fec583d54493f879d2ae44a743423bf8a04371ab
+Source: https://github.com/paullouisageneau/usrsctp/tree/fec583d54493f879d2ae44a743423bf8a04371ab
+Local modifications: none
+
+plog (MIT)
+Version/revision: 94899e0b926ac1b0f4750bfbd495167b4a6ae9ef
+Commit: 94899e0b926ac1b0f4750bfbd495167b4a6ae9ef
+Source: https://github.com/SergiusTheBest/plog/tree/94899e0b926ac1b0f4750bfbd495167b4a6ae9ef
+Local modifications: none
+
+nlohmann/json (MIT)
+Version/revision: 55f93686c01528224f448c19128836e7df245f72
+Commit: 55f93686c01528224f448c19128836e7df245f72
+Source: https://github.com/nlohmann/json/tree/55f93686c01528224f448c19128836e7df245f72
+Local modifications: none
+
+OpenSSL is a separate runtime dependency, not embedded in this source/binary archive.
+OpenSSL-Package: https://github.com/krzyzanowskim/OpenSSL-Package
+OpenSSL license: https://www.openssl.org/source/license.html
+App distributors must include the license and applicable notices for their actual
+resolved OpenSSL version in addition to these bundled-component notices.
+
+App redistribution: preserve these license texts and source-availability notices
+in the app documentation/resources or an accessible Open Source Licenses screen.
+SwiftPM does not automatically copy this XCFramework metadata into your app.

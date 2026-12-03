@@ -41,6 +41,13 @@ function noise(x, y, s) {
   return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
 }
 
+function sameColors(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 export class GlyphField {
   constructor(host) {
     this.host = host;
@@ -48,20 +55,23 @@ export class GlyphField {
     this.canvas.className = 'glyphs';
     this.canvas.setAttribute('aria-hidden', 'true');
     host.append(this.canvas);
-    this.g = this.canvas.getContext('2d');
+    this.g = this.canvas.getContext?.('2d') || null;
     this.tick = -1;
+    this.dpr = 0;
     this.dirty = true;
     this.buckets = ALPHA.map(() => []);
     this.colors = DEFAULT_COLORS;
-    this.ro = new ResizeObserver(() => (this.dirty = true));
-    this.ro.observe(host);
+    this.ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => (this.dirty = true)) : null;
+    this.ro?.observe(host);
   }
 
   layout() {
+    if (!this.g) return false;
     const w = this.host.clientWidth;
     const h = this.host.clientHeight;
     if (!w || !h) return false;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2);
+    this.dpr = dpr;
     this.w = w;
     this.h = h;
     this.cell = Math.max(10, Math.min(15, w / 42));
@@ -83,17 +93,23 @@ export class GlyphField {
    * colors: [sparkle, core, coastline, strays]. Redraws at most FPS times a second.
    */
   update(t, energy = 0, colors = DEFAULT_COLORS) {
-    const tt = t % 100000; // keep the numbers small; still identical on every phone
+    if (!this.g) return;
+    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2);
+    if (dpr !== this.dpr) this.dirty = true;
+    const safeT = Number.isFinite(t) ? t : 0;
+    const tt = ((safeT % 100000) + 100000) % 100000; // keep numbers small & non-negative; identical on every phone
     const tick = Math.floor(tt * FPS);
-    if (tick === this.tick && !this.dirty) return;
+    const colorsChanged = !sameColors(this.colors, colors);
+    if (tick === this.tick && !this.dirty && !colorsChanged) return;
     if (this.dirty && !this.layout()) return;
     this.tick = tick;
-    this.colors = colors;
-    this.draw(tt, energy);
+    this.colors = [...colors];
+    this.draw(tt, Number.isFinite(energy) ? Math.max(0, Math.min(1, energy)) : 0);
   }
 
   draw(t, energy) {
     const { g, cols, rows, cell, buckets } = this;
+    if (!g) return;
     for (const b of buckets) b.length = 0;
 
     // Noise scaled to the box, so the "map" looks the same on any screen size,
@@ -131,12 +147,16 @@ export class GlyphField {
     for (let b = 0; b < ALPHA.length; b++) {
       const list = buckets[b];
       if (!list.length) continue;
-      g.fillStyle = this.colors[b];
+      g.fillStyle = this.colors[b] || DEFAULT_COLORS[b];
       g.globalAlpha = ALPHA[b];
       for (let i = 0; i < list.length; i += 3) {
         g.fillText(CHARS[list[i + 2]], (list[i] + 0.5) * cell, (list[i + 1] + 0.5) * cell);
       }
     }
     g.globalAlpha = 1;
+  }
+
+  destroy() {
+    this.ro?.disconnect();
   }
 }
