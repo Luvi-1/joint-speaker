@@ -1,0 +1,38 @@
+name: JointSpeakerHost
+options:
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+packages:
+  libdatachannel:
+    url: https://github.com/HaishinKit/libdatachannel-xcframework.git
+    exactVersion: 0.24.6
+targets:
+  JointSpeakerHost:
+    type: application
+    platform: iOS
+    dependencies:
+      - package: libdatachannel
+    sources:
+      - JointSpeakerHost
+      - path: ../public
+        type: folder
+      - path: ../node_modules/libopus-wasm/dist
+        type: folder
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: KJHLSC8V9Y
+        PRODUCT_BUNDLE_IDENTIFIER: com.a2zopen.jointspeaker.host
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "6"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: JointSpeakerHost/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Joint Speaker
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES

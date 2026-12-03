@@ -2,60 +2,85 @@
 
 Turn every phone in the room into one big, synchronized speaker.
 
-One device hosts the party. Friends scan a QR code (or type a 4-letter code) in their phone's browser. There's nothing to install. Every phone then plays the same audio at the same moment, so together they sound like one loud speaker. Each screen also turns into a coloured light that changes in step with all the others.
+One device hosts the party. Friends scan a QR code (or type a 4-letter code) in their phone's browser — or join directly in the native iPhone app. Every phone plays the same audio at the exact same moment, so together they sound like one loud speaker. Each screen also turns into a coloured light that sways in step with all the others.
 
-## Start a party (Mac)
+## Host directly from an iPhone (No Computer Needed)
 
-**Double-click `Start Joint Speaker.command`.** It starts everything, opens Chrome straight into a new party, and keeps your Mac awake. Keep the Terminal window it opens running during the party; close it to stop.
+The native iOS app (**JointSpeakerHost**, iOS 27+) includes a built-in HTTP, `TCP_NODELAY` WebSocket, and UDP server (`EmbeddedRelay`), so an iPhone can host a party anywhere over **home Wi-Fi** or its own **Personal Hotspot** without a Mac or external server.
+
+1. Open `ios/JointSpeakerHost.xcodeproj` in Xcode 27 or later, select a signing team, and run **JointSpeakerHost** on your iPhone.
+2. Keep **On This iPhone** selected (the default 1-tap mode) and tap **Start a party**. Allow Local Network access if iOS asks.
+3. Have friends scan the QR code on your iPhone screen in Safari or Chrome and tap **Join party**.
+4. Stream live system audio or play a synced song file:
+   - **Live system audio:** Tap **Start streaming**, choose the full display in the system picker, and play music in any app. Because iOS plays the source app immediately on the host phone, turn down the host iPhone's media volume if guests are within earshot.
+   - **Synced song file:** Pick an MP3, M4A, or WAV file directly in the app. Both the host iPhone (`AVAudioEngine`) and every guest play in 0 ms lockstep from the shared clock.
+
+### Native iPhone-to-iPhone Speaker Mode (`Join Speaker`)
+
+A second iPhone with **JointSpeakerHost** installed can switch to **Join Speaker** (pasting the invite link or entering `host:port` + the 4-letter party code) to join as a native ultra-low-latency speaker:
+- Registers directly over UDP (`JSUB` / `JACK`) and receives 10 ms Opus v2 frames (`JMED`) with RED redundant previous-frame recovery (falling back automatically to WebSocket if UDP is blocked).
+- Decodes in hardware via `AVAudioConverter` into a 5 ms `AVAudioEngine` I/O buffer with continuous ±0.3% fractional resampling for drift-free multi-phone lockstep.
+
+### Hosting via an External Relay (Optional)
+
+You can also switch **JointSpeakerHost** to **Use External Relay** and point it at `npm start` running on a Mac or LAN server:
+1. With Node.js 22 or newer, run `npm install`, then `npm start` on a computer on the same Wi-Fi, and copy the address printed under **On phones (Wi-Fi)**.
+2. In **JointSpeakerHost**, select **Use External Relay**, enter that address, and tap **Start a party**.
+
+The iPhone sends encrypted 10 ms Opus v2 frames (with RED previous-frame copies) over UDP to the relay, which fans them out over unordered WebRTC DataChannels to **any number of browser guests simultaneously** (and over `JMED` UDP to native iPhone speakers, or WebSocket Opus v2 if a browser blocks UDP). With one guest, playback starts with a **16 ms** `AudioWorklet` queue; with multiple guests, all speakers lock to a shared server deadline (**25–240 ms**, slewed smoothly from guest timing reports).
+
+## Host from a Mac browser
+
+**Double-click `Start Joint Speaker.command`.** It starts the relay, opens Chrome straight into a new party, and keeps your Mac awake. Keep the Terminal window open during the party; close it to stop.
 
 - If macOS asks whether to allow `node` to accept incoming connections, click **Allow**.
-- To bring the invite up big, click **Show to the room** (or the QR code) and turn your laptop towards everyone.
-- Friends scan the QR code with their phone camera and tap **Join party**. Phones must be on the **same Wi-Fi** as your Mac.
+- Click **Invite** or the QR code to display it for the room.
+- Friends scan the QR code with their phone camera and tap **Join party** on the **same Wi-Fi**.
 
 Prefer the terminal? Run `npm install` once, then `npm start`, and open `http://localhost:3000` in Chrome.
 
-## Two ways to play music
+## Two ways to play music from a browser
 
 ### 1. Stream a tab (Spotify, YouTube, SoundCloud, anything)
-On the laptop (Chrome, Edge or Brave):
-1. Open open.spotify.com in another Chrome tab and log in. A free account works.
+On a computer (Chrome, Edge, Brave, or Arc):
+1. Open open.spotify.com in another tab and log in. A free account works.
 2. On the host page, click **Share a tab**, pick the Spotify tab, and keep **Also share tab audio** on.
 3. Press play in Spotify. If the shared tab stays silent, the host page reminds you to press play.
 
-Friends don't need Spotify or an account; their phones just play the sound.
-
-Control the music in that tab as normal. Every phone (and the laptop) plays it about 1 second later, all together. The **Live buffer** slider sets that delay. Lower it for less lag, or raise it if phones stutter on weak Wi-Fi.
+Tab audio is captured in **10 ms** (`480`-frame) chunks and played on every phone (and the computer) together **140 ms** later by default. The **Delay** slider in **Settings** adjusts that buffer from **40 ms to 2 s** — lower it for near-instant response on fast Wi-Fi, or raise it if phones stutter on congested networks.
 
 ### 2. Play a song file
-Pick an MP3/M4A/WAV from any device, including a phone acting as host. It's sent to every phone, and you get play, pause and seek controls. This mode has the tightest sync because each phone has the whole song in advance.
-
-## Why not Spotify *on a phone*?
-
-iOS and Android don't let any app capture the sound coming out of another app like Spotify or Apple Music, and the music services block it too. That's why the music has to come from a laptop browser tab or a song file. Every "phones as one speaker" app runs into this same limit.
+Pick an MP3/M4A/WAV from any device, including a phone acting as host. Each phone pre-buffers the song (`220 ms` play lead, `160 ms` seek lead) and gives you synchronized play, pause, and seek controls.
 
 ## Getting the sync tight
 
-- On the host, press **Play test**. Every speaker clicks at the same moments.
-- If one phone sounds late (common with **Bluetooth** speakers or earbuds), open **Fine-tune timing** on that phone and slide right until the clicks line up. Each phone remembers its setting.
+- Click **Sound check** (`Test guest speakers` on iOS) to play synchronized clicks across the room. Expand the speaker count to see which devices have joined and check their ping or audio state.
+- **Auto-tune (iPhone host):** put the guest phones next to the host iPhone with their volume up, pause the music, open the speaker list and tap **Auto-tune timing**. The host's microphone listens to each phone's clicks on its own, measures how late that phone's speaker really is, sets its **Timing** for you, then re-checks it and shows how many milliseconds are left.
+- Guests can open **Speaker settings** to name their phone. If one device's hardware output sounds slightly late (for example over Bluetooth), slide **Timing** to the right until its clicks line up with the others (or tap **Reset** to return to `0 ms`). Each phone remembers its name and adjustment.
 - Turn every phone's volume all the way up, and keep the screen on with the page open. Phones pause web audio when the screen locks.
 - On iPhone, the silent switch is handled automatically on iOS 17 and later.
 
 ## How the sync works
 
-1. **Shared clock:** each device pings the server every 1.5 s and works out its clock offset, NTP-style. It trusts only the fastest round trips, which typically puts devices within a few milliseconds of each other on Wi-Fi.
-2. **Timestamped audio:** each piece of audio carries the server time it should be *heard*. Each device converts that to its own audio clock, including its speaker's output latency, and schedules it with the Web Audio API.
-3. **Drift correction:** phone audio clocks run slightly fast or slow. Each device measures its drift and adjusts playback speed by up to ±0.3% (too small to hear) to stay locked.
+1. **Shared clock:** each device pings the host/relay (`120 ms` lock-on burst, then every `1.5 s`), rejects high-RTT outliers, and tracks NTP midpoint offsets — putting devices within a few milliseconds of each other on Wi-Fi or Personal Hotspot.
+2. **Timestamped audio & ring-buffer worklet:** every 10 ms frame carries its server playout deadline. Browser guests render live audio on the dedicated Web Audio thread via `PlaybackProcessor` (`public/playback-worklet.js`), eliminating main-thread scheduling jitter.
+3. **Drift correction:** device audio clocks run slightly fast or slow. Each speaker measures sub-millisecond queue drift and resamples playback speed by up to ±0.3% (inaudible) to stay locked indefinitely.
 
 ## Files
 
 | Path | What it does |
 | --- | --- |
-| `server.js` | Web server and WebSocket hub: rooms, clock pings, live-audio relay, song uploads, QR codes |
-| `public/audio.js` | Clock sync, the drift-correcting scheduler, live and file players |
-| `public/capture-worklet.js` | Captures the shared tab's audio on the host |
-| `public/app.js` | Screens, controls and networking |
-| `public/index.html`, `public/styles.css` | The interface |
+| `server.js` | Node HTTP server and WebSocket hub: rooms, clock pings, live-audio relay, song Range streaming, QR codes |
+| `realtime-media.js` | Multi-guest WebRTC DataChannel Opus v2 + `JSUB`/`JACK`/`JMED` UDP speaker relay |
+| `public/audio.js` | Clock sync, drift-correcting scheduler, multi-guest/WS Opus v2 & PCM live receiver, file player |
+| `public/playback-worklet.js` | Continuous stereo ring-buffer `AudioWorkletProcessor` with drift resampling & gap crossfade |
+| `public/realtime-audio.js` | Browser WebRTC DataChannel guest receiver and Opus WASM decoder |
+| `public/capture-worklet.js` | Captures shared tab audio in 10 ms (`480`-frame) chunks on browser hosts |
+| `public/app.js` | Screens, controls, state management, and WebSocket/WebRTC networking |
+| `public/glyphs.js` | Deterministic shared-clock neon glyph canvas artwork |
+| `public/index.html`, `public/styles.css` | Single-card responsive interface |
+| `ios/JointSpeakerHost/` | Native Swift 6 iPhone app: `EmbeddedRelay` on-device server, `HostRoom` capture/file host, `NativeSpeaker` direct UDP speaker |
 
 ## Using it outside one Wi-Fi network
 
-Deploy the folder to any Node host that supports WebSockets (Render, Railway, Fly.io and so on). With HTTPS, phones also keep their screens awake automatically. Live streaming uses about 1.5 Mbit/s per phone.
+No router nearby? Turn on **Personal Hotspot** on the host iPhone and host directly from **JointSpeakerHost**. For remote internet parties, deploy this folder to any Node host that supports WebSockets (Render, Railway, Fly.io, etc.) over HTTPS.
