@@ -13,15 +13,7 @@ final class EmbeddedRelay: @unchecked Sendable {
         let host: Bool
         let audio: String?
         let rtt: Int?
-        let readyTrackId: String?
         let directUdp: Bool
-    }
-
-    struct PlaybackSnapshot: Sendable, Equatable {
-        var playing: Bool
-        var startAt: Double
-        var offset: Double
-        var pauseAt: Double
     }
 
     struct Snapshot: Sendable, Equatable {
@@ -31,24 +23,16 @@ final class EmbeddedRelay: @unchecked Sendable {
         let lanURLs: [URL]
         let guests: Int
         let guestList: [GuestInfo]
-        let trackId: String?
-        let trackName: String?
-        let playback: PlaybackSnapshot
         let liveOn: Bool
         let liveDelay: Double
     }
 
-    private static let playLeadMs: Double = 380
-    private static let seekLeadMs: Double = 220
-    private static let pauseLeadMs: Double = 100
     private static let beepsLeadMs: Double = 300
     private static let defaultRoomDelayMs: Double = 140
     private static let iphoneStartDelayMs: Double = 75
     private static let iphoneMinDelayMs: Double = 35
     private static let iphoneMaxDelayMs: Double = 240
     private static let udpTimeoutMs: Double = 3_500
-    private static let maxUploadBytes = 80 * 1024 * 1024
-    private static let streamChunkBytes = 64 * 1024
     private static let maxPendingOpusFrames = 8
     private static let maxWsBacklogBytes = 32 * 1024
     private static let wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -64,14 +48,6 @@ final class EmbeddedRelay: @unchecked Sendable {
         "ico": "image/x-icon",
         "json": "application/json; charset=utf-8",
         "webmanifest": "application/manifest+json; charset=utf-8",
-        "mp3": "audio/mpeg",
-        "m4a": "audio/mp4",
-        "aac": "audio/aac",
-        "wav": "audio/wav",
-        "ogg": "audio/ogg",
-        "opus": "audio/ogg",
-        "flac": "audio/flac",
-        "webm": "audio/webm",
     ]
 
     private final class WSClient: @unchecked Sendable {
@@ -83,9 +59,10 @@ final class EmbeddedRelay: @unchecked Sendable {
         var roomCode: String?
         var audio: String?
         var rtt: Int?
-        var readyTrackId: String?
         var nudge: Int = 0
         var directUdp = false
+        /// This iPhone's own speaker (HostRoom's call-path player), joined over loopback.
+        var hostSpeaker = false
         let udpTokenBytes: Data
         let udpTokenHex: String
         var udpConnection: NWConnection?
@@ -127,13 +104,6 @@ final class EmbeddedRelay: @unchecked Sendable {
         var ramp: RampState?
     }
 
-    private struct TrackData {
-        let id: String
-        let name: String
-        let mimeType: String
-        let data: Data
-    }
-
     private final class Room {
         let code: String
         let hostKey: String
@@ -142,8 +112,6 @@ final class EmbeddedRelay: @unchecked Sendable {
         var listeners: [UUID: WSClient] = [:]
         var delay: Double = EmbeddedRelay.defaultRoomDelayMs
         var live = LiveState()
-        var track: TrackData?
-        var playback = PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
         var membersTimerScheduled = false
 
         init(code: String, hostKey: String, directHostActive: Bool) {
@@ -262,14 +230,6 @@ final class EmbeddedRelay: @unchecked Sendable {
                 delay: Self.iphoneStartDelayMs,
                 ramp: nil
             )
-            if room.playback.playing {
-                room.playback = PlaybackSnapshot(
-                    playing: false,
-                    startAt: 0,
-                    offset: Self.currentPosition(of: room, at: now),
-                    pauseAt: now
-                )
-            }
             self.broadcastStateOnQueue(room)
         }
     }
@@ -290,81 +250,6 @@ final class EmbeddedRelay: @unchecked Sendable {
                 LiveAudio.monotonicMs - captureMs < LiveAudio.maxCaptureAgeMs
             else { return }
             self.fanOutLiveOpusOnQueue(room: room, opusV2Payload: opusV2Payload)
-        }
-    }
-
-    func setDirectTrack(name: String, mimeType: String, data: Data) -> String {
-        queue.sync {
-            guard let room = rooms[primaryRoomCode] else { return "" }
-            let id = Self.randomHex(bytes: 6)
-            let safeName = String(name.prefix(120))
-            let sniffed = Self.sniffAudioMime(data: data, fallbackHeader: mimeType) ?? "audio/mpeg"
-            room.track = TrackData(id: id, name: safeName.isEmpty ? "Untitled" : safeName, mimeType: sniffed, data: data)
-            room.live = LiveState(on: false)
-            room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
-            broadcastStateOnQueue(room)
-            return id
-        }
-    }
-
-    func playDirect(offset: Double? = nil) -> PlaybackSnapshot? {
-        queue.sync {
-            guard let room = rooms[primaryRoomCode], room.track != nil else { return nil }
-            let now = LiveAudio.monotonicMs
-            room.live = LiveState(on: false)
-            let rawOffset = offset ?? Self.currentPosition(of: room, at: now)
-            let clampedOffset = max(0, min(86_400, rawOffset.isFinite ? rawOffset : 0))
-            room.playback = PlaybackSnapshot(
-                playing: true,
-                startAt: now + Self.playLeadMs,
-                offset: clampedOffset,
-                pauseAt: 0
-            )
-            broadcastStateOnQueue(room)
-            return room.playback
-        }
-    }
-
-    func pauseDirect() -> PlaybackSnapshot? {
-        queue.sync {
-            guard let room = rooms[primaryRoomCode], room.playback.playing else { return nil }
-            let now = LiveAudio.monotonicMs
-            if now < room.playback.startAt {
-                room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: room.playback.offset, pauseAt: 0)
-            } else {
-                let pauseAt = now + Self.pauseLeadMs
-                room.playback = PlaybackSnapshot(
-                    playing: false,
-                    startAt: 0,
-                    offset: Self.currentPosition(of: room, at: pauseAt),
-                    pauseAt: pauseAt
-                )
-            }
-            broadcastStateOnQueue(room)
-            return room.playback
-        }
-    }
-
-    func seekDirect(to offset: Double) -> PlaybackSnapshot? {
-        queue.sync {
-            guard let room = rooms[primaryRoomCode], room.track != nil else { return nil }
-            let now = LiveAudio.monotonicMs
-            let clamped = max(0, min(86_400, offset.isFinite ? offset : 0))
-            if room.playback.playing {
-                room.playback = PlaybackSnapshot(playing: true, startAt: now + Self.seekLeadMs, offset: clamped, pauseAt: 0)
-            } else {
-                room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: clamped, pauseAt: 0)
-            }
-            broadcastStateOnQueue(room)
-            return room.playback
-        }
-    }
-
-    func stopDirect() {
-        queue.async { [weak self] in
-            guard let self, !self.stopped, let room = self.rooms[self.primaryRoomCode] else { return }
-            room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
-            self.broadcastStateOnQueue(room)
         }
     }
 
@@ -690,11 +575,6 @@ final class EmbeddedRelay: @unchecked Sendable {
 
         let keepAlive = request.headers["connection"]?.lowercased() != "close"
 
-        if request.method == "POST", request.path == "/api/upload" {
-            handleUploadRequestOnQueue(connection: connection, request: request, initialBody: remainder, keepAlive: keepAlive)
-            return
-        }
-
         guard request.method == "GET" || request.method == "HEAD" else {
             sendHTTPResponse(
                 connection: connection,
@@ -779,36 +659,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             return
         }
 
-        // /track/:room/:id
-        if path.hasPrefix("/track/") {
-            let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-            if parts.count == 3 {
-                let roomCode = String(parts[1])
-                let trackId = String(parts[2])
-                guard let room = rooms[roomCode], let track = room.track, track.id == trackId else {
-                    sendHTTPResponse(
-                        connection: connection,
-                        status: 404,
-                        statusText: "Not Found",
-                        headers: ["Content-Length": "0"],
-                        body: Data(),
-                        keepAlive: keepAlive,
-                        remainder: remainder
-                    )
-                    return
-                }
-                serveTrackOnQueue(
-                    connection: connection,
-                    track: track,
-                    rangeHeader: request.headers["range"],
-                    isHead: isHead,
-                    keepAlive: keepAlive,
-                    remainder: remainder
-                )
-                return
-            }
-        }
-
         // /vendor/opus/*
         if path.hasPrefix("/vendor/opus/") {
             let subPath = String(path.dropFirst("/vendor/opus/".count))
@@ -884,190 +734,6 @@ final class EmbeddedRelay: @unchecked Sendable {
         )
     }
 
-    private func serveTrackOnQueue(
-        connection: NWConnection,
-        track: TrackData,
-        rangeHeader: String?,
-        isHead: Bool,
-        keepAlive: Bool,
-        remainder: Data
-    ) {
-        let total = track.data.count
-        var baseHeaders: [String: String] = [
-            "Content-Type": track.mimeType,
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "private, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-        ]
-
-        if let rangeHeader {
-            guard let (start, end) = Self.parseByteRange(rangeHeader, totalLength: total) else {
-                baseHeaders["Content-Range"] = "bytes */\(total)"
-                baseHeaders["Content-Length"] = "0"
-                sendHTTPResponse(
-                    connection: connection,
-                    status: 416,
-                    statusText: "Range Not Satisfiable",
-                    headers: baseHeaders,
-                    body: Data(),
-                    keepAlive: keepAlive,
-                    remainder: remainder
-                )
-                return
-            }
-            let length = end - start + 1
-            baseHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
-            baseHeaders["Content-Length"] = "\(length)"
-            if isHead {
-                sendHTTPResponse(connection: connection, status: 206, statusText: "Partial Content", headers: baseHeaders, body: Data(), keepAlive: keepAlive, remainder: remainder)
-            } else {
-                let slice = track.data.subdata(in: (track.data.startIndex + start) ..< (track.data.startIndex + end + 1))
-                streamHTTPBody(connection: connection, status: 206, statusText: "Partial Content", headers: baseHeaders, body: slice, keepAlive: keepAlive, remainder: remainder)
-            }
-            return
-        }
-
-        baseHeaders["Content-Length"] = "\(total)"
-        if isHead {
-            sendHTTPResponse(connection: connection, status: 200, statusText: "OK", headers: baseHeaders, body: Data(), keepAlive: keepAlive, remainder: remainder)
-        } else {
-            streamHTTPBody(connection: connection, status: 200, statusText: "OK", headers: baseHeaders, body: track.data, keepAlive: keepAlive, remainder: remainder)
-        }
-    }
-
-    private func handleUploadRequestOnQueue(
-        connection: NWConnection,
-        request: ParsedHTTPRequest,
-        initialBody: Data,
-        keepAlive: Bool
-    ) {
-        let roomCode = (request.queryItems["room"] ?? "").uppercased()
-        let providedKey = request.headers["x-host-key"] ?? ""
-        guard let room = rooms[roomCode], Self.constantTimeEqual(room.hostKey, providedKey) else {
-            let err = Data("{\"error\":\"Only the host can add songs\"}".utf8)
-            sendHTTPResponseAndClose(connection: connection, status: 403, statusText: "Forbidden", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err)
-            return
-        }
-
-        let declaredLength = request.headers["content-length"].flatMap(Int.init)
-        if let declaredLength, declaredLength > Self.maxUploadBytes {
-            let err = Data("{\"error\":\"File too big (max 80 MB)\"}".utf8)
-            sendHTTPResponseAndClose(connection: connection, status: 413, statusText: "Payload Too Large", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err)
-            return
-        }
-        if let declaredLength, declaredLength == 0 {
-            let err = Data("{\"error\":\"That file is empty\"}".utf8)
-            sendHTTPResponseAndClose(connection: connection, status: 400, statusText: "Bad Request", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err)
-            return
-        }
-
-        let targetLength = declaredLength ?? -1
-        collectUploadBodyOnQueue(
-            connection: connection,
-            roomCode: roomCode,
-            request: request,
-            accumulated: initialBody,
-            targetLength: targetLength,
-            keepAlive: keepAlive
-        )
-    }
-
-    private func collectUploadBodyOnQueue(
-        connection: NWConnection,
-        roomCode: String,
-        request: ParsedHTTPRequest,
-        accumulated: Data,
-        targetLength: Int,
-        keepAlive: Bool
-    ) {
-        if accumulated.count > Self.maxUploadBytes {
-            let err = Data("{\"error\":\"File too big (max 80 MB)\"}".utf8)
-            sendHTTPResponseAndClose(connection: connection, status: 413, statusText: "Payload Too Large", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err)
-            return
-        }
-
-        if targetLength >= 0, accumulated.count >= targetLength {
-            let exact = accumulated.prefix(targetLength)
-            let leftover = Data(accumulated.dropFirst(targetLength))
-            finishUploadOnQueue(connection: connection, roomCode: roomCode, request: request, data: Data(exact), keepAlive: keepAlive, remainder: leftover)
-            return
-        }
-
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] chunk, _, isComplete, error in
-            guard let self, !self.stopped else {
-                connection.cancel()
-                return
-            }
-            if error != nil {
-                connection.cancel()
-                return
-            }
-            var next = accumulated
-            if let chunk, !chunk.isEmpty {
-                next.append(chunk)
-            }
-            if isComplete {
-                if targetLength >= 0, next.count < targetLength {
-                    // Truncated upload on client abort — discard cleanly.
-                    connection.cancel()
-                    return
-                }
-                self.finishUploadOnQueue(connection: connection, roomCode: roomCode, request: request, data: next, keepAlive: false, remainder: Data())
-                return
-            }
-            self.collectUploadBodyOnQueue(connection: connection, roomCode: roomCode, request: request, accumulated: next, targetLength: targetLength, keepAlive: keepAlive)
-        }
-    }
-
-    private func finishUploadOnQueue(
-        connection: NWConnection,
-        roomCode: String,
-        request: ParsedHTTPRequest,
-        data: Data,
-        keepAlive: Bool,
-        remainder: Data
-    ) {
-        guard !data.isEmpty else {
-            let err = Data("{\"error\":\"That file is empty\"}".utf8)
-            sendHTTPResponse(connection: connection, status: 400, statusText: "Bad Request", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err, keepAlive: keepAlive, remainder: remainder)
-            return
-        }
-        guard let mime = Self.sniffAudioMime(data: data, fallbackHeader: request.headers["content-type"]) else {
-            let err = Data("{\"error\":\"Unsupported audio format\"}".utf8)
-            sendHTTPResponse(connection: connection, status: 415, statusText: "Unsupported Media Type", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err, keepAlive: keepAlive, remainder: remainder)
-            return
-        }
-        guard let room = rooms[roomCode] else {
-            let err = Data("{\"error\":\"Party ended\"}".utf8)
-            sendHTTPResponseAndClose(connection: connection, status: 404, statusText: "Not Found", headers: ["Content-Type": "application/json; charset=utf-8", "Content-Length": "\(err.count)"], body: err)
-            return
-        }
-
-        let trackId = Self.randomHex(bytes: 6)
-        let rawName = (request.queryItems["name"] ?? "Untitled").trimmingCharacters(in: .whitespacesAndNewlines)
-        let trackName = String((rawName.isEmpty ? "Untitled" : rawName).prefix(120))
-        room.track = TrackData(id: trackId, name: trackName, mimeType: mime, data: data)
-        room.live = LiveState(on: false)
-        room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
-        broadcastStateOnQueue(room)
-
-        let body = Data("{\"id\":\"\(trackId)\"}".utf8)
-        sendHTTPResponse(
-            connection: connection,
-            status: 200,
-            statusText: "OK",
-            headers: [
-                "Content-Type": "application/json; charset=utf-8",
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Length": "\(body.count)",
-            ],
-            body: body,
-            keepAlive: keepAlive,
-            remainder: remainder
-        )
-    }
-
     private func sendHTTPResponseAndClose(
         connection: NWConnection,
         status: Int,
@@ -1108,60 +774,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             self.readHTTPRequestOnQueue(connection: connection, buffer: remainder)
         })
     }
-
-    private func streamHTTPBody(
-        connection: NWConnection,
-        status: Int,
-        statusText: String,
-        headers: [String: String],
-        body: Data,
-        keepAlive: Bool,
-        remainder: Data
-    ) {
-        var headerLines = "HTTP/1.1 \(status) \(statusText)\r\n"
-        var merged = headers
-        merged["Connection"] = keepAlive ? "keep-alive" : "close"
-        for (k, v) in merged {
-            headerLines += "\(k): \(v)\r\n"
-        }
-        headerLines += "\r\n"
-
-        connection.send(content: Data(headerLines.utf8), completion: .contentProcessed { [weak self] error in
-            guard let self, error == nil, !self.stopped else {
-                connection.cancel()
-                return
-            }
-            self.sendNextChunkOnQueue(connection: connection, body: body, offset: 0, keepAlive: keepAlive, remainder: remainder)
-        })
-    }
-
-    private func sendNextChunkOnQueue(
-        connection: NWConnection,
-        body: Data,
-        offset: Int,
-        keepAlive: Bool,
-        remainder: Data
-    ) {
-        guard offset < body.count else {
-            if keepAlive {
-                readHTTPRequestOnQueue(connection: connection, buffer: remainder)
-            } else {
-                connection.cancel()
-            }
-            return
-        }
-        let end = min(body.count, offset + Self.streamChunkBytes)
-        let chunk = body.subdata(in: (body.startIndex + offset) ..< (body.startIndex + end))
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            guard let self, error == nil, !self.stopped else {
-                connection.cancel()
-                return
-            }
-            self.sendNextChunkOnQueue(connection: connection, body: body, offset: end, keepAlive: keepAlive, remainder: remainder)
-        })
-    }
-
-    // MARK: - RFC 6455 WebSocket Engine
 
     private func upgradeToWebSocketOnQueue(connection: NWConnection, wsKey: String, initialBuffer: Data) {
         let digest = Insecure.SHA1.hash(data: Data((wsKey + Self.wsGuid).utf8))
@@ -1474,11 +1086,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             } else {
                 client.rtt = nil
             }
-            if let ready = json["ready"] as? String, !ready.isEmpty {
-                client.readyTrackId = String(ready.prefix(64))
-            } else {
-                client.readyTrackId = nil
-            }
             if let nudge = Self.finiteDouble(json["nudge"]) {
                 client.nudge = max(-1_000, min(1_000, Int(nudge.rounded())))
             }
@@ -1606,6 +1213,7 @@ final class EmbeddedRelay: @unchecked Sendable {
         room.listeners[client.socketId] = client
         client.role = "listener"
         client.roomCode = room.code
+        client.hostSpeaker = message["hostSpeaker"] as? Bool == true && room.directHostActive && Self.isLoopback(client.connection)
 
         let currentPort = Int(boundPortMutex.withLock { $0 })
         sendJSONOnQueue(to: client, object: [
@@ -1645,30 +1253,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             } else {
                 room.live = LiveState(on: on)
             }
-            if room.live.on, room.playback.playing {
-                room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: Self.currentPosition(of: room, at: now), pauseAt: now)
-            }
-        case "play":
-            guard room.track != nil else { return }
-            room.live = LiveState(on: false)
-            let rawOffset = Self.finiteDouble(message["offset"]) ?? Self.currentPosition(of: room, at: now)
-            room.playback = PlaybackSnapshot(playing: true, startAt: now + Self.playLeadMs, offset: max(0, min(86_400, rawOffset)), pauseAt: 0)
-        case "pause":
-            guard room.playback.playing else { return }
-            if now < room.playback.startAt {
-                room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: room.playback.offset, pauseAt: 0)
-            } else {
-                let at = now + Self.pauseLeadMs
-                room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: Self.currentPosition(of: room, at: at), pauseAt: at)
-            }
-        case "seek":
-            guard room.track != nil else { return }
-            let offset = max(0, min(86_400, Self.finiteDouble(message["offset"]) ?? 0))
-            room.playback = room.playback.playing
-                ? PlaybackSnapshot(playing: true, startAt: now + Self.seekLeadMs, offset: offset, pauseAt: 0)
-                : PlaybackSnapshot(playing: false, startAt: 0, offset: offset, pauseAt: 0)
-        case "stop":
-            room.playback = PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
         case "beeps":
             broadcastJSONOnQueue(room: room, object: ["type": "beeps", "at": now + Self.beepsLeadMs, "count": 12, "interval": 500])
             return
@@ -1750,20 +1334,16 @@ final class EmbeddedRelay: @unchecked Sendable {
         return room
     }
 
-    private static func currentPosition(of room: Room, at timestampMs: Double) -> Double {
-        let pb = room.playback
-        if !pb.playing { return pb.offset }
-        return pb.offset + max(0, timestampMs - pb.startAt) / 1_000.0
-    }
-
     private func publicStateObjectOnQueue(for room: Room) -> [String: Any] {
         var liveObj: [String: Any] = ["on": room.live.on]
         if room.live.on {
             if let source = room.live.source { liveObj["source"] = source }
             if room.live.direct {
                 liveObj["direct"] = true
-                liveObj["audioTrack"] = room.directHostActive && room.listeners.count == 1
+                liveObj["audioTrack"] = room.directHostActive
             }
+            // The host plays along, so every phone keeps the shared deadline, even with one guest.
+            if Self.hasHostSpeaker(room) { liveObj["shared"] = true }
             if let transport = room.live.transport { liveObj["transport"] = transport }
             liveObj["startedAt"] = room.live.startedAt
             liveObj["delay"] = room.live.delay
@@ -1776,30 +1356,12 @@ final class EmbeddedRelay: @unchecked Sendable {
             }
         }
 
-        let trackObj: Any
-        if let track = room.track {
-            trackObj = [
-                "id": track.id,
-                "name": track.name,
-                "url": "/track/\(room.code)/\(track.id)",
-            ]
-        } else {
-            trackObj = NSNull()
-        }
-
         return [
             "room": room.code,
             "delay": room.live.on && room.live.source == "iphone" ? room.live.delay : room.delay,
             "live": liveObj,
-            "track": trackObj,
-            "playback": [
-                "playing": room.playback.playing,
-                "startAt": room.playback.startAt,
-                "offset": room.playback.offset,
-                "pauseAt": room.playback.pauseAt,
-            ],
             "hostOnline": room.hostOnline,
-            "speakers": room.listeners.count + (room.hostOnline ? 1 : 0),
+            "speakers": room.listeners.values.filter { !$0.hostSpeaker }.count + (room.hostOnline ? 1 : 0),
         ]
     }
 
@@ -1847,7 +1409,6 @@ final class EmbeddedRelay: @unchecked Sendable {
                     "host": true,
                     "audio": "ready",
                     "rtt": 0,
-                    "ready": room.track?.id as Any,
                     "nudge": 0,
                 ])
             } else if let wsHost = room.wsHost, !wsHost.closed {
@@ -1875,17 +1436,29 @@ final class EmbeddedRelay: @unchecked Sendable {
             "host": isHost,
             "audio": client.audio as Any,
             "rtt": client.rtt as Any,
-            "ready": client.readyTrackId as Any,
             "nudge": client.nudge,
             "directUdp": client.directUdp,
         ]
+    }
+
+    private static func hasHostSpeaker(_ room: Room) -> Bool {
+        room.listeners.values.contains { $0.hostSpeaker && !$0.closed }
+    }
+
+    private static func isLoopback(_ connection: NWConnection) -> Bool {
+        guard case .hostPort(let host, _) = connection.endpoint else { return false }
+        switch host {
+        case .ipv4(let address): return address.isLoopback
+        case .ipv6(let address): return address.isLoopback
+        default: return false
+        }
     }
 
     private func makeSnapshotOnQueue(for room: Room) -> Snapshot {
         let currentPort = boundPortMutex.withLock { $0 }
         let now = LiveAudio.monotonicMs
         let guests = room.listeners.values
-            .filter { !$0.closed }
+            .filter { !$0.closed && !$0.hostSpeaker }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             .map { client in
                 let udpActive = client.directUdp && (now - client.udpLastSeenMs) < Self.udpTimeoutMs
@@ -1895,7 +1468,6 @@ final class EmbeddedRelay: @unchecked Sendable {
                     host: false,
                     audio: client.audio,
                     rtt: client.rtt,
-                    readyTrackId: client.readyTrackId,
                     directUdp: udpActive
                 )
             }
@@ -1906,9 +1478,6 @@ final class EmbeddedRelay: @unchecked Sendable {
             lanURLs: Self.discoverLanURLs(port: currentPort),
             guests: guests.count,
             guestList: guests,
-            trackId: room.track?.id,
-            trackName: room.track?.name,
-            playback: room.playback,
             liveOn: room.live.on,
             liveDelay: room.live.on && room.live.source == "iphone" ? room.live.delay : room.delay
         )
@@ -2104,83 +1673,6 @@ final class EmbeddedRelay: @unchecked Sendable {
         }
 
         return ParsedHTTPRequest(method: method, target: rawTarget, path: decodedPath, queryItems: query, headers: headers)
-    }
-
-    private static func parseByteRange(_ header: String, totalLength: Int) -> (Int, Int)? {
-        guard totalLength > 0 else { return nil }
-        let trimmed = header.trimmingCharacters(in: .whitespaces)
-        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
-        let spec = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-        guard !spec.isEmpty, !spec.contains(",") else { return nil }
-        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
-
-        let left = String(parts[0]).trimmingCharacters(in: .whitespaces)
-        let right = String(parts[1]).trimmingCharacters(in: .whitespaces)
-
-        if left.isEmpty {
-            // Suffix range: bytes=-N
-            guard !right.isEmpty, right.allSatisfy(\.isNumber), let suffix = Int(right), suffix > 0 else {
-                return nil
-            }
-            let start = max(0, totalLength - suffix)
-            return (start, totalLength - 1)
-        }
-
-        guard left.allSatisfy(\.isNumber), let start = Int(left), start >= 0, start < totalLength else {
-            return nil
-        }
-
-        if right.isEmpty {
-            return (start, totalLength - 1)
-        }
-
-        guard right.allSatisfy(\.isNumber), let rawEnd = Int(right), rawEnd >= start else {
-            return nil
-        }
-        return (start, min(totalLength - 1, rawEnd))
-    }
-
-    static func sniffAudioMime(data: Data, fallbackHeader: String?) -> String? {
-        let count = data.count
-        let s = data.startIndex
-        if count >= 12 {
-            if data[s ..< s + 4] == Data("RIFF".utf8), data[(s + 8) ..< (s + 12)] == Data("WAVE".utf8) {
-                return "audio/wav"
-            }
-            if data[(s + 4) ..< (s + 8)] == Data("ftyp".utf8) {
-                return "audio/mp4"
-            }
-        }
-        if count >= 4 {
-            if data[s ..< s + 4] == Data("OggS".utf8) { return "audio/ogg" }
-            if data[s ..< s + 4] == Data("fLaC".utf8) { return "audio/flac" }
-            if data[s ..< s + 4] == Data([0x1A, 0x45, 0xDF, 0xA3]) { return "audio/webm" }
-        }
-        if count >= 3, data[s ..< s + 3] == Data("ID3".utf8) {
-            return "audio/mpeg"
-        }
-        if count >= 2, data[s] == 0xFF, (data[s + 1] & 0xE0) == 0xE0 {
-            let layer = (data[s + 1] >> 1) & 0x03
-            return layer == 0 ? "audio/aac" : "audio/mpeg"
-        }
-
-        if let raw = fallbackHeader?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() {
-            let allowed: Set<String> = [
-                "audio/mpeg", "audio/mp3", "audio/mp4", "audio/x-m4a", "audio/aac",
-                "audio/wav", "audio/x-wav", "audio/wave", "audio/ogg", "audio/opus",
-                "audio/flac", "audio/webm", "application/octet-stream",
-            ]
-            if allowed.contains(raw) {
-                // Reject HTML/script masquerading as octet-stream
-                let prefixText = String(decoding: data.prefix(64), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if prefixText.hasPrefix("<!doctype") || prefixText.hasPrefix("<html") || prefixText.hasPrefix("<script") || prefixText.hasPrefix("<svg") {
-                    return nil
-                }
-                return raw == "audio/mp3" ? "audio/mpeg" : (raw == "audio/x-m4a" ? "audio/mp4" : (raw == "audio/x-wav" || raw == "audio/wave" ? "audio/wav" : raw))
-            }
-        }
-        return nil
     }
 
     private static func isValidLivePcmPacket(_ data: Data) -> Bool {

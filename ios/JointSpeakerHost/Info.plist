@@ -5,7 +5,7 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>Joint Speaker connects phones directly over Wi-Fi or Personal Hotspot to play synchronized audio.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Joint Speaker listens to each guest phone's test clicks for a few seconds to line up their timing. Nothing is recorded or sent anywhere.</string>
+    <string>Joint Speaker uses the voice-call sound path to play in sync on the host iPhone, and listens to guest phones' test clicks to line up their timing. Nothing is recorded or sent anywhere.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

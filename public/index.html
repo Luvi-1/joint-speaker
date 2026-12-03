@@ -80,18 +80,13 @@
       <ul id="speaker-names" role="list" aria-label="Connected speakers"></ul>
     </details>
 
-    <div class="seg" role="tablist" aria-label="Music source">
-      <button type="button" role="tab" id="source-live" data-tab="live" aria-controls="tab-live" aria-selected="true">Stream a tab</button>
-      <button type="button" role="tab" id="source-file" data-tab="file" aria-controls="tab-file" aria-selected="false">Song file</button>
-    </div>
-
-    <div id="tab-live" class="tab" role="tabpanel" aria-labelledby="source-live">
+    <div id="tab-live" class="tab">
       <div id="live-idle" class="stack">
         <div class="pill-row" id="stream-actions">
           <button id="live-start" class="pill pill-white" type="button">Share a tab</button>
         </div>
         <p class="tiny" id="stream-hint">Choose the tab playing your music and turn on tab audio.</p>
-        <p id="live-unsupported" class="tiny" hidden>To share a tab, open this page in Chrome on a computer. You can play a song file here.</p>
+        <p id="live-unsupported" class="tiny" hidden>To share a tab, open this page in Chrome on a computer.</p>
       </div>
       <div id="live-on" class="stack" hidden>
         <div class="live-row">
@@ -102,47 +97,6 @@
         <div id="live-bars" class="bars" aria-hidden="true"></div>
         <p id="live-silent" class="tiny" hidden>Press play in the tab you’re sharing.</p>
       </div>
-    </div>
-
-    <div id="tab-file" class="tab" role="tabpanel" aria-labelledby="source-file" hidden>
-      <div id="upload-box" class="stack" hidden>
-        <div class="upload-head">
-          <p class="tiny upload-title">Uploading <span id="upload-name"></span></p>
-          <button id="upload-cancel" class="pill pill-dark pill-sm" type="button">Cancel</button>
-        </div>
-        <div id="upload-progress" class="line" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="upload-meter"></span></div>
-      </div>
-      <div id="track-box" class="stack" hidden>
-        <div class="track-head">
-          <p id="track-name" class="track-name"></p>
-          <p id="track-ready" class="tiny"></p>
-        </div>
-        <div class="scrub">
-          <div class="bar-range thin" data-bar>
-            <span class="bar-fill"></span>
-            <input id="seek" type="range" min="0" max="1000" step="5" value="0" aria-label="Song position">
-          </div>
-          <div class="times"><span id="t-pos">0:00</span><span id="t-dur">0:00</span></div>
-        </div>
-        <div class="controls">
-          <button id="restart-btn" class="glyph" type="button" aria-label="Play from start">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2v14H6zM19 5.5v13L9.5 12z"/></svg>
-          </button>
-          <button id="play-btn" class="glyph glyph-big" type="button" aria-label="Play">
-            <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4L19 12z"/></svg>
-            <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h4.2v15H6zM13.8 4.5H18v15h-4.2z"/></svg>
-          </button>
-          <label class="glyph file-pick" title="Choose another song">
-            <span class="sr-only">Choose another song</span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h10M4 17h6M18 13v8M14 17h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-            <input class="file-input" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac">
-          </label>
-        </div>
-      </div>
-      <label id="file-empty" class="pill pill-white pill-block file-pick">
-        Choose a song
-        <input class="file-input" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac">
-      </label>
     </div>
 
     <nav class="panel-actions" aria-label="Party actions">

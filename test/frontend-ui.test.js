@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import {
   clampNudge,
   fmtDelay,
-  fmtTime,
   initApp,
   isLocalHostname,
   normalizeRoomCode,
@@ -72,13 +71,7 @@ test('pickInviteBase prefers private Wi-Fi LAN URLs over link-local and localhos
   assert.equal(isLocalHostname('192.168.1.10'), false);
 });
 
-test('fmtTime and fmtDelay format durations and low-latency delays cleanly', () => {
-  assert.equal(fmtTime(0), '0:00');
-  assert.equal(fmtTime(65.9), '1:05');
-  assert.equal(fmtTime(-5), '0:00');
-  assert.equal(fmtTime(NaN), '0:00');
-  assert.equal(fmtTime(Infinity), '0:00');
-
+test('fmtDelay formats low-latency delays cleanly', () => {
   assert.equal(fmtDelay(40), '40 ms');
   assert.equal(fmtDelay(140), '140 ms');
   assert.equal(fmtDelay(980), '980 ms');
@@ -247,7 +240,6 @@ class MiniElement {
     this._text = '';
     this.clientWidth = 300;
     this.clientHeight = 200;
-    this.files = null;
   }
 
   get className() { return [...this.classList.set].join(' '); }
@@ -497,7 +489,6 @@ function mountTestDom(t, {
   ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
 } = {}) {
   const sockets = [];
-  const xhrs = [];
   const wakeLocks = [];
   const workletModules = [];
   const workletNodes = [];
@@ -530,24 +521,6 @@ function mountTestDom(t, {
     }
     serverSendBinary(buf) {
       this.onmessage?.({ data: buf });
-    }
-  }
-
-  class FakeXHR {
-    constructor() {
-      this.upload = {};
-      this.headers = {};
-      this.aborted = false;
-      this.status = 0;
-      this.responseText = '';
-      xhrs.push(this);
-    }
-    open(method, url) { this.method = method; this.url = url; }
-    setRequestHeader(k, v) { this.headers[k] = v; }
-    send(body) { this.body = body; }
-    abort() {
-      this.aborted = true;
-      this.onabort?.();
     }
   }
 
@@ -664,11 +637,6 @@ function mountTestDom(t, {
     addEventListener(type, fn) {
       if (type === 'statechange') this._listeners.add(fn);
     }
-    decodeAudioData(_ab, ok) {
-      const buf = this.createBuffer(2, 48000 * 120, 48000);
-      ok(buf);
-      return Promise.resolve(buf);
-    }
   }
 
   const makeStore = () => {
@@ -770,7 +738,6 @@ function mountTestDom(t, {
     MediaStream: globalThis.MediaStream,
     RTCPeerConnection: globalThis.RTCPeerConnection,
     WebSocket: globalThis.WebSocket,
-    XMLHttpRequest: globalThis.XMLHttpRequest,
     fetch: globalThis.fetch,
     confirm: globalThis.confirm,
     requestAnimationFrame: globalThis.requestAnimationFrame,
@@ -787,7 +754,6 @@ function mountTestDom(t, {
   globalThis.MediaStream = class FakeMediaStream { constructor(tracks = []) { this.tracks = tracks; } };
   globalThis.RTCPeerConnection = withRtc ? FakeRTCPeerConnection : undefined;
   globalThis.WebSocket = FakeWebSocket;
-  globalThis.XMLHttpRequest = FakeXHR;
   globalThis.confirm = () => true;
   globalThis.requestAnimationFrame = () => 1;
   globalThis.cancelAnimationFrame = () => {};
@@ -811,7 +777,6 @@ function mountTestDom(t, {
     globalThis.MediaStream = saved.MediaStream;
     globalThis.RTCPeerConnection = saved.RTCPeerConnection;
     globalThis.WebSocket = saved.WebSocket;
-    globalThis.XMLHttpRequest = saved.XMLHttpRequest;
     globalThis.fetch = saved.fetch;
     globalThis.confirm = saved.confirm;
     globalThis.requestAnimationFrame = saved.requestAnimationFrame;
@@ -824,7 +789,6 @@ function mountTestDom(t, {
     win,
     nav,
     sockets,
-    xhrs,
     wakeLocks,
     workletModules,
     workletNodes,
@@ -865,8 +829,6 @@ test('private browsing storage errors do not break nudge slider, reset button, o
       room: 'ABCD',
       delay: 1000,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 2,
     },
@@ -898,11 +860,18 @@ test('private browsing storage errors do not break nudge slider, reset button, o
   assert.equal(doc.querySelector('#listen').inert, false);
 });
 
-test('listener clears stale song duration/progress when host leaves while paused and handles no-room cleanly', async (t) => {
+test('listener ignores legacy track/playback fields, shows host left, and handles no-room cleanly', async (t) => {
   const { S, doc, sockets, wakeLocks, resolveWakeLock } = mountTestDom(t, { search: '?r=ABCD' });
+  const fetched = [];
+  const harnessFetch = globalThis.fetch;
+  globalThis.fetch = (url, ...rest) => {
+    fetched.push(String(url));
+    return harnessFetch(url, ...rest);
+  };
   doc.querySelector('#join-form').dispatchEvent({ type: 'submit' });
   const ws = sockets[0];
   ws.serverOpen();
+  // Older iPhone relays still send song-mode fields; they must be ignored.
   ws.serverSend({
     type: 'welcome',
     role: 'listener',
@@ -912,28 +881,25 @@ test('listener clears stale song duration/progress when host leaves while paused
       delay: 1000,
       live: { on: false },
       track: { id: 't1', name: 'Sunset Groove', url: '/track/ABCD/t1' },
-      playback: { playing: false, startAt: 0, offset: 45, pauseAt: 0 },
+      playback: { playing: true, startAt: 0, offset: 45, pauseAt: 0 },
       hostOnline: true,
       speakers: 2,
     },
   });
-
-  // Wait for async loadTrack decode
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(S.file.trackId, 't1');
-  assert.equal(doc.querySelector('#card-big').textContent, '0:45');
-  assert.equal(doc.querySelector('#np-dur').textContent, '-1:15');
-  assert.equal(doc.querySelector('#np-fill').style.width, '37.5%');
+  assert.deepEqual(fetched.filter((u) => u.startsWith('/track/')), []);
+  assert.equal(doc.querySelector('#card-big').textContent, 'ABCD');
+  assert.equal(doc.querySelector('#now-title').textContent, 'Waiting for music');
+  assert.equal(doc.querySelector('#np-dur').textContent, '2 speakers');
+  assert.equal(doc.querySelector('#np-fill').style.width, '0%');
 
-  // Now host disconnects while song is paused: #np-dur and #np-fill must clear!
+  // Host disconnects: the card shows the host left.
   ws.serverSend({
     type: 'state',
     state: {
       room: 'ABCD',
       delay: 1000,
       live: { on: false },
-      track: { id: 't1', name: 'Sunset Groove', url: '/track/ABCD/t1' },
-      playback: { playing: false, startAt: 0, offset: 45, pauseAt: 0 },
       hostOnline: false,
       speakers: 1,
     },
@@ -956,8 +922,8 @@ test('listener clears stale song duration/progress when host leaves while paused
   assert.equal(S.wakeLock, null);
 });
 
-test('host resolves LAN QR invite, surfaces guest RTT/paused state, and aborts upload on cancel or leave', async (t) => {
-  const { S, doc, sockets, xhrs } = mountTestDom(t, {
+test('host resolves LAN QR invite, surfaces guest RTT/paused state, and leaves cleanly', async (t) => {
+  const { S, doc, sockets } = mountTestDom(t, {
     ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
   });
   doc.querySelector('#host-btn').click();
@@ -972,8 +938,6 @@ test('host resolves LAN QR invite, surfaces guest RTT/paused state, and aborts u
       room: 'WXYZ',
       delay: 1000,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 3,
     },
@@ -999,28 +963,7 @@ test('host resolves LAN QR invite, surfaces guest RTT/paused state, and aborts u
   assert.match(memberItems[2].textContent, /Sam Android.*Sound paused/);
   assert.equal(memberItems[2].querySelector('small').classList.contains('warn'), true);
 
-  // Start uploading a song file, check progress bar, and cancel it via #upload-cancel
-  const fileInput = doc.querySelector('#file-empty .file-input');
-  fileInput.files = [{ name: 'My Favorite Track.mp3', size: 4 * 1024 * 1024, type: 'audio/mpeg' }];
-  fileInput.dispatchEvent({ type: 'change' });
-  assert.equal(xhrs.length, 1);
-  assert.equal(doc.querySelector('#upload-box').hidden, false);
-  assert.equal(doc.querySelector('#upload-name').textContent, 'My Favorite Track');
-
-  xhrs[0].upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 4 });
-  assert.equal(doc.querySelector('#upload-progress').getAttribute('aria-valuenow'), '25');
-
-  doc.querySelector('#upload-cancel').click();
-  assert.equal(xhrs[0].aborted, true);
-  assert.equal(S.upload, null);
-  assert.equal(doc.querySelector('#upload-box').hidden, true);
-
-  // Leaving party also aborts any active upload
-  fileInput.files = [{ name: 'Second Song.mp3', size: 2 * 1024 * 1024, type: 'audio/mpeg' }];
-  fileInput.dispatchEvent({ type: 'change' });
-  assert.equal(xhrs.length, 2);
   doc.querySelector('#host [data-leave]').click();
-  assert.equal(xhrs[1].aborted, true);
   assert.equal(doc.body.dataset.screen, 'home');
   assert.equal(doc.title, 'Joint Speaker');
 });
@@ -1035,8 +978,7 @@ test('host auto-tune nudge is applied exactly, shown on the slider, and reported
     role: 'listener',
     room: 'ABCD',
     state: {
-      room: 'ABCD', delay: 1000, live: { on: false }, track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 }, hostOnline: true, speakers: 2,
+      room: 'ABCD', delay: 1000, live: { on: false }, hostOnline: true, speakers: 2,
     },
   });
 
@@ -1066,8 +1008,6 @@ test('suspended listener queues incoming sound check until audio is resumed and 
       room: 'ABCD',
       delay: 1000,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 2,
     },
@@ -1131,8 +1071,6 @@ test('reconnects immediately on online/visibilitychange and handles host room re
       room: 'ABCD',
       delay: 1000,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 1,
     },
@@ -1159,8 +1097,6 @@ test('reconnects immediately on online/visibilitychange and handles host room re
       room: 'NEWP',
       delay: 1000,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 1,
     },
@@ -1169,65 +1105,6 @@ test('reconnects immediately on online/visibilitychange and handles host room re
   assert.equal(S.room, 'NEWP');
   assert.equal(doc.querySelector('#host-code').textContent, 'NEWP');
   assert.match(doc.querySelector('.island-text').textContent, /Started new party NEWP/);
-});
-
-test('scrubber seekLockUntil prevents snap-back until server state arrives', async (t) => {
-  const { S, doc, sockets } = mountTestDom(t, {
-    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
-  });
-  doc.querySelector('#host-btn').click();
-  const ws = sockets[0];
-  ws.serverOpen();
-  ws.serverSend({
-    type: 'welcome',
-    role: 'host',
-    room: 'SEEK',
-    hostKey: 'hk',
-    state: {
-      room: 'SEEK',
-      delay: 1000,
-      live: { on: false },
-      track: { id: 'song1', name: 'Test Track', url: '/track/SEEK/song1' },
-      playback: { playing: false, startAt: 0, offset: 10, pauseAt: 0 },
-      hostOnline: true,
-      speakers: 1,
-    },
-  });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(S.file.duration, 120);
-  assert.equal(doc.querySelector('#t-pos').textContent, '0:10');
-
-  // Host drags scrubber to 50% (1:00) and releases
-  const seek = doc.querySelector('#seek');
-  seek.value = '500';
-  seek.dispatchEvent({ type: 'input' });
-  assert.equal(doc.querySelector('#t-pos').textContent, '1:00');
-  assert.equal(seek.getAttribute('aria-valuetext'), '1:00 of 2:00');
-
-  seek.dispatchEvent({ type: 'change' });
-  assert.deepEqual(ws.sent.at(-1), { type: 'seek', offset: 60 });
-
-  // Before server replies with updated offset, members message triggers renderHost():
-  // scrubber must NOT snap back to 0:10!
-  ws.serverSend({ type: 'members', members: [] });
-  assert.equal(seek.value, '500');
-  assert.equal(doc.querySelector('#t-pos').textContent, '1:00');
-
-  // Once server broadcasts new state, seekLockUntil clears and reflects server offset
-  ws.serverSend({
-    type: 'state',
-    state: {
-      room: 'SEEK',
-      delay: 1000,
-      live: { on: false },
-      track: { id: 'song1', name: 'Test Track', url: '/track/SEEK/song1' },
-      playback: { playing: false, startAt: 0, offset: 60, pauseAt: 0 },
-      hostOnline: true,
-      speakers: 1,
-    },
-  });
-  assert.equal(S.seekLockUntil, 0);
-  assert.equal(doc.querySelector('#t-pos').textContent, '1:00');
 });
 
 test('Phase 2: multi-guest WebRTC (speakers >= 2), direct iPhone ws-opus routing, and playback worklet lifecycle', async (t) => {
@@ -1262,8 +1139,6 @@ test('Phase 2: multi-guest WebRTC (speakers >= 2), direct iPhone ws-opus routing
       room: 'OPUS',
       delay: 60,
       live: { on: true, source: 'iphone', startedAt: 5000, delay: 60, rtc: true, transport: 'opus' },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 5,
     },
@@ -1308,8 +1183,6 @@ test('Phase 2: multi-guest WebRTC (speakers >= 2), direct iPhone ws-opus routing
       room: 'OPUS',
       delay: 45,
       live: { on: true, source: 'iphone', direct: true, startedAt: 6000, delay: 45, transport: 'ws-opus' },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 3,
     },
@@ -1366,8 +1239,6 @@ test('Phase 2: host 40..2000 ms delay slider and 10 ms (480-frame) tab capture w
       room: 'FAST',
       delay: 140,
       live: { on: false },
-      track: null,
-      playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
       hostOnline: true,
       speakers: 2,
     },
@@ -1408,4 +1279,23 @@ test('Phase 2: host 40..2000 ms delay slider and 10 ms (480-frame) tab capture w
   S.playLocal = true;
   doc.querySelector('#live-stop').click();
   assert.ok(capNode.posted.includes('stop'));
+});
+
+test('a host iPhone that plays along keeps one browser guest on the shared deadline over the data channel', async (t) => {
+  const { S, doc, sockets } = mountTestDom(t, { search: '?r=SYNC', withRtc: true });
+  doc.querySelector('#join-form').dispatchEvent({ type: 'submit' });
+  await new Promise((r) => setTimeout(r, 10));
+  const ws = sockets[0];
+  ws.serverOpen();
+  const live = { on: true, source: 'iphone', direct: true, audioTrack: true, startedAt: 7000, delay: 75, transport: 'ws-opus' };
+  const state = (extra) => ({ room: 'SYNC', delay: 75, live: { ...live, ...extra }, hostOnline: true, speakers: 2 });
+
+  ws.serverSend({ type: 'welcome', role: 'listener', room: 'SYNC', state: state({}) });
+  assert.equal(S.live.single, true, 'alone with a host that plays instantly');
+  assert.equal(S.mediaTrack.packetsOnly, false);
+
+  ws.serverSend({ type: 'state', state: state({ shared: true }) });
+  assert.equal(S.live.single, false);
+  assert.equal(S.mediaTrack.packetsOnly, true);
+  assert.equal(ws.sent.filter((m) => m.type === 'audio-track-request').length, 2);
 });

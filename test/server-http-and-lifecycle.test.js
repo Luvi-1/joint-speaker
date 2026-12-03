@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -152,170 +151,12 @@ test('ephemeral PORT=0, /api/info, /qr.svg, /vendor/opus, and static security', 
       expectedStatuses.includes(res.status),
       `target ${target}: expected one of ${expectedStatuses}, got ${res.status}`,
     );
-    assert.ok(!res.raw.includes('MAX_UPLOAD_BYTES'), `path traversal leaked server.js on ${target}`);
+    assert.ok(!res.raw.includes('MAX_ROOMS'), `path traversal leaked server.js on ${target}`);
   }
-});
-
-test('song upload validation, MIME sniffing/XSS protection, HTTP Range 206/416, backpressure, and client abort', { timeout: 10000 }, async (t) => {
-  const { port, baseUrl, join } = await startServer(t);
-  const host = await join('host');
-  const { room, hostKey } = host.reply;
-  const guest = await join('listener', room);
-
-  // Wrong HTTP method on /api/upload -> 405
-  const getUpload = await fetch(`${baseUrl}/api/upload?room=${room}`);
-  assert.equal(getUpload.status, 405);
-  assert.equal(getUpload.headers.get('allow'), 'POST');
-
-  // Unauthorized upload -> 403
-  const forbidden = await fetch(`${baseUrl}/api/upload?room=${room}&name=Test`, {
-    method: 'POST',
-    headers: { 'x-host-key': 'wrong-key' },
-    body: Buffer.from('hello'),
-  });
-  assert.equal(forbidden.status, 403);
-
-  // Empty upload -> 400
-  const empty = await fetch(`${baseUrl}/api/upload?room=${room}&name=Empty`, {
-    method: 'POST',
-    headers: { 'x-host-key': hostKey },
-    body: Buffer.alloc(0),
-  });
-  assert.equal(empty.status, 400);
-
-  // Oversized Content-Length rejected immediately -> 413
-  const oversizeRes = await new Promise((resolve, reject) => {
-    const req = http.request(`${baseUrl}/api/upload?room=${room}&name=Huge`, {
-      method: 'POST',
-      headers: {
-        'x-host-key': hostKey,
-        'content-length': String(85 * 1024 * 1024),
-      },
-    }, (res) => {
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
-    });
-    req.on('error', reject);
-    req.write(Buffer.alloc(1024));
-    req.end();
-  });
-  assert.equal(oversizeRes.status, 413);
-
-  // Upload MP3 bytes with dangerous Content-Type: text/html -> sanitized & sniffed to audio/mpeg!
-  const totalBytes = 260 * 1024 + 37; // > 4 x 64 KB chunks to exercise chunked streaming & backpressure
-  const mp3Data = Buffer.alloc(totalBytes);
-  mp3Data.write('ID3', 0, 'ascii');
-  for (let i = 3; i < totalBytes; i++) mp3Data[i] = (i * 73 + 19) & 0xff;
-
-  const trackState = message(guest.socket, m => m.type === 'state' && !!m.state.track);
-  const uploadRes = await fetch(`${baseUrl}/api/upload?room=${room}&name=${encodeURIComponent('My Song\u0000')}`, {
-    method: 'POST',
-    headers: {
-      'x-host-key': hostKey,
-      'content-type': 'text/html; charset=utf-8',
-    },
-    body: mp3Data,
-  });
-  assert.equal(uploadRes.status, 200);
-  const { id: trackId } = await uploadRes.json();
-  const broadcasted = (await trackState).state;
-  assert.equal(broadcasted.track.id, trackId);
-  assert.equal(broadcasted.track.name, 'My Song');
-
-  const trackUrl = `${baseUrl}${broadcasted.track.url}`;
-
-  // Full GET
-  const fullRes = await fetch(trackUrl);
-  assert.equal(fullRes.status, 200);
-  assert.equal(fullRes.headers.get('content-type'), 'audio/mpeg');
-  assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
-  assert.equal(fullRes.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(Number(fullRes.headers.get('content-length')), totalBytes);
-  assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), mp3Data);
-
-  // Partial Range 206: start-end, open-ended, clamped end, suffix, single-byte
-  for (const [rangeHdr, expStart, expEnd] of [
-    ['bytes=0-0', 0, 0],
-    ['bytes=0-999', 0, 999],
-    ['bytes=65530-131100', 65530, 131100], // crosses 64 KB chunk boundaries
-    [`bytes=${totalBytes - 50}-`, totalBytes - 50, totalBytes - 1],
-    [`bytes=${totalBytes - 20}-${totalBytes + 5000}`, totalBytes - 20, totalBytes - 1],
-    ['bytes=-128', totalBytes - 128, totalBytes - 1],
-    [`bytes=-${totalBytes + 999}`, 0, totalBytes - 1],
-  ]) {
-    const r = await fetch(trackUrl, { headers: { Range: rangeHdr } });
-    assert.equal(r.status, 206, `Range ${rangeHdr} should return 206`);
-    assert.equal(r.headers.get('content-range'), `bytes ${expStart}-${expEnd}/${totalBytes}`);
-    assert.equal(Number(r.headers.get('content-length')), expEnd - expStart + 1);
-    assert.deepEqual(Buffer.from(await r.arrayBuffer()), mp3Data.subarray(expStart, expEnd + 1));
-  }
-
-  // HEAD with Range returns 206 + exact headers + empty body
-  const headRange = await fetch(trackUrl, { method: 'HEAD', headers: { Range: 'bytes=10-29' } });
-  assert.equal(headRange.status, 206);
-  assert.equal(headRange.headers.get('content-range'), `bytes 10-29/${totalBytes}`);
-  assert.equal(Number(headRange.headers.get('content-length')), 20);
-  assert.equal((await headRange.arrayBuffer()).byteLength, 0);
-
-  // Unsatisfiable / invalid Range headers -> 416 with Content-Range: bytes */total
-  for (const badRange of [
-    `bytes=${totalBytes}-${totalBytes + 10}`,
-    `bytes=${totalBytes}-`,
-    'bytes=500-100',
-    'bytes=-0',
-    'bytes=-',
-    'bytes=abc-def',
-    'bytes=0-10, 20-30',
-  ]) {
-    const r = await fetch(trackUrl, { headers: { Range: badRange } });
-    assert.equal(r.status, 416, `Bad range "${badRange}" should return 416`);
-    assert.equal(r.headers.get('content-range'), `bytes */${totalBytes}`);
-  }
-
-  // Unknown range unit ignored per RFC 9110 -> 200 OK
-  const unknownUnit = await fetch(trackUrl, { headers: { Range: 'items=0-5' } });
-  assert.equal(unknownUnit.status, 200);
-  assert.equal((await unknownUnit.arrayBuffer()).byteLength, totalBytes);
-
-  // Aborted mid-upload must NOT overwrite the existing room.track!
-  await new Promise((resolve) => {
-    const sock = net.connect(port, '127.0.0.1', () => {
-      sock.write(
-        `POST /api/upload?room=${room}&name=Half HTTP/1.1\r\n` +
-        `Host: 127.0.0.1:${port}\r\n` +
-        `X-Host-Key: ${hostKey}\r\n` +
-        `Content-Length: 500000\r\n\r\n`,
-      );
-      sock.write(Buffer.alloc(4096, 0x42), () => {
-        sock.destroy();
-        resolve();
-      });
-    });
-  });
-  await wait(80);
-
-  // Existing track is still intact, and aborting mid-download under backpressure doesn't crash server
-  await new Promise((resolve, reject) => {
-    const req = http.get(trackUrl, (res) => {
-      res.once('data', () => {
-        req.destroy();
-        resolve();
-      });
-    });
-    req.on('error', (err) => {
-      if (err.code !== 'ECONNRESET') reject(err);
-    });
-  });
-  await wait(50);
-
-  const checkStillAlive = await fetch(trackUrl, { headers: { Range: 'bytes=0-2' } });
-  assert.equal(checkStillAlive.status, 206);
-  assert.equal(Buffer.from(await checkStillAlive.arrayBuffer()).toString('ascii'), 'ID3');
 });
 
 test('clock sync precision, socket replacement, and host/status NaN sanitization', { timeout: 8000 }, async (t) => {
-  const { baseUrl, join } = await startServer(t);
+  const { join } = await startServer(t);
   const host = await join('host', null, null, { name: '   ' });
   const { room, hostKey } = host.reply;
 
@@ -343,20 +184,7 @@ test('clock sync precision, socket replacement, and host/status NaN sanitization
   assert.equal(hostCloseCode, 4000);
   assert.equal(newHost.reply.state.speakers, 2);
 
-  // Upload a track so we can test play/pause/seek and NaN/Infinity guards
-  const wav = Buffer.alloc(64);
-  wav.write('RIFF', 0);
-  wav.write('WAVE', 8);
-  const uploaded = message(g2.socket, m => m.type === 'state' && !!m.state.track);
-  const upRes = await fetch(`${baseUrl}/api/upload?room=${room}&name=TestWav`, {
-    method: 'POST',
-    headers: { 'x-host-key': hostKey },
-    body: wav,
-  });
-  assert.equal(upRes.status, 200);
-  await uploaded;
-
-  // Attempt to send non-finite / out-of-bounds numbers in set, play, seek, status
+  // Attempt to send non-finite / out-of-bounds numbers in set and status
   // Note: JSON.stringify turns NaN/Infinity into null, while huge numbers like 1e309 parse as Infinity!
   assert.equal(newHost.reply.state.delay, 140);
   newHost.socket.send('{"type":"set","delay":1e309}');
@@ -368,7 +196,7 @@ test('clock sync precision, socket replacement, and host/status NaN sanitization
   newHost.socket.send(JSON.stringify({ type: 'set', delay: 999999 }));
   assert.equal((await setClamped).state.delay, 5000);
 
-  // Measure fresh server ts and verify low-latency leads: play (380ms), seek (220ms), beeps (300ms)
+  // Measure fresh server ts and verify the low-latency beeps lead (300ms)
   const refPong = message(newHost.socket, m => m.type === 'pong' && m.t0 === 99);
   newHost.socket.send(JSON.stringify({ type: 'ping', t0: 99 }));
   const serverRef = (await refPong).ts;
@@ -377,31 +205,6 @@ test('clock sync precision, socket replacement, and host/status NaN sanitization
   newHost.socket.send(JSON.stringify({ type: 'beeps' }));
   const beeps = await beepsMsg;
   assert.ok(beeps.at - serverRef >= 280 && beeps.at - serverRef <= 600);
-
-  const playState = message(g2.socket, m => m.type === 'state' && m.state.playback.playing);
-  newHost.socket.send('{"type":"play","offset":1e309}');
-  const pb1 = (await playState).state.playback;
-  assert.equal(pb1.playing, true);
-  assert.equal(pb1.offset, 0); // non-finite offset ignored -> currentPos (0)
-  assert.ok(pb1.startAt - serverRef >= 360 && pb1.startAt - serverRef <= 700);
-
-  const seekRefPong = message(newHost.socket, m => m.type === 'pong' && m.t0 === 100);
-  newHost.socket.send(JSON.stringify({ type: 'ping', t0: 100 }));
-  const seekRef = (await seekRefPong).ts;
-
-  const seekState = message(g2.socket, m => m.type === 'state' && m.state.playback.offset === 12.5);
-  newHost.socket.send(JSON.stringify({ type: 'seek', offset: 12.5 }));
-  const pbSeek = (await seekState).state.playback;
-  assert.equal(pbSeek.playing, true);
-  assert.ok(pbSeek.startAt - seekRef >= 200 && pbSeek.startAt - seekRef <= 500);
-  assert.ok(pbSeek.startAt < pb1.startAt);
-
-  // Pausing during SEEK_LEAD_MS (< startAt) immediately cancels without scheduling future pauseAt
-  const pausedEarly = message(g2.socket, m => m.type === 'state' && !m.state.playback.playing);
-  newHost.socket.send(JSON.stringify({ type: 'pause' }));
-  const pb2 = (await pausedEarly).state.playback;
-  assert.equal(pb2.playing, false);
-  assert.equal(pb2.pauseAt, 0);
 
   // Status sanitization with extreme rtt/nudge values
   const membersMsg = message(newHost.socket, m => m.type === 'members' && m.members.some(x => x.id === 'same-phone-id' && x.nudge === -1000));

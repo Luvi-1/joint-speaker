@@ -18,11 +18,6 @@ final class NativeSpeaker {
     private(set) var liveOn = false
     private(set) var directUdpActive = false
     private(set) var rttMs: Int?
-    private(set) var trackName: String?
-    private(set) var loadingSong = false
-    private(set) var playingSong = false
-    private(set) var songPosition: Double = 0
-    private(set) var songDuration: Double = 0
     private(set) var checkingSound = false
     private(set) var decodedFrames: Int = 0
     private(set) var error: String?
@@ -34,7 +29,6 @@ final class NativeSpeaker {
     var muted: Bool = false {
         didSet {
             renderCore.setMuted(muted)
-            songPlayer.setMuted(muted)
             sendStatusSoon()
         }
     }
@@ -48,7 +42,6 @@ final class NativeSpeaker {
                 return
             }
             renderCore.setNudgeMs(clamped)
-            songPlayer.setNudgeMs(clamped)
             audioPipeline.updateConfig { $0.nudgeMs = clamped }
             sendStatusSoon()
         }
@@ -59,22 +52,22 @@ final class NativeSpeaker {
         if liveOn {
             return directUdpActive ? "Direct UDP Opus" : "WebSocket Audio"
         }
-        if trackName != nil {
-            return playingSong ? "Synced Song" : "Song Ready"
-        }
         return "Synced · Waiting"
     }
 
     private let enableHardwareAudio: Bool
+    /// The host iPhone playing along: sound goes out the voice-call path (see CallPathVolume).
+    private let callPath: Bool
+    /// Set when the call path couldn't keep Spotify quiet on this iPhone.
+    private(set) var callPathNote: String?
     private let clientId = UUID().uuidString.lowercased()
     @ObservationIgnored let renderCore = RealtimeRenderCore()
-    @ObservationIgnored let songPlayer = SongRenderPlayer()
     @ObservationIgnored private var audioPipeline: AudioReceivePipeline!
 
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var liveSourceNode: AVAudioSourceNode?
-    @ObservationIgnored private var songSourceNode: AVAudioSourceNode?
     @ObservationIgnored private var routeChangeObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var engineChangeObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var cachedOutputLatencyMs: Double = 15.0
 
     @ObservationIgnored private var baseHTTPURL: URL?
@@ -83,9 +76,6 @@ final class NativeSpeaker {
     @ObservationIgnored private var pingTask: Task<Void, Never>?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var udpTask: Task<Void, Never>?
-    @ObservationIgnored private var songDownloadTask: Task<Void, Never>?
-    @ObservationIgnored private var songPositionTask: Task<Void, Never>?
-    @ObservationIgnored private var pauseWorkTask: Task<Void, Never>?
     @ObservationIgnored private var udpSocket: SpeakerUDPSocket?
 
     // Clock & stream timing state
@@ -96,22 +86,12 @@ final class NativeSpeaker {
     @ObservationIgnored private var lastPongMs = -Double.infinity
 
     @ObservationIgnored private var currentLiveStartedAt: Double?
-    @ObservationIgnored private var currentTrackId: String?
-    @ObservationIgnored private var readyTrackId: String?
-    @ObservationIgnored private var currentPlayback: PlaybackInfo?
     @ObservationIgnored private var pendingBeeps: (at: Double, count: Int, interval: Double)?
 
     struct RampInfo: Decodable, Equatable, Sendable {
         let from: Double
         let at: Double
         let duration: Double
-    }
-
-    private struct PlaybackInfo: Decodable, Equatable, Sendable {
-        let playing: Bool
-        let startAt: Double
-        let offset: Double
-        let pauseAt: Double
     }
 
     private struct InboundRelayMessage: Decodable {
@@ -123,18 +103,12 @@ final class NativeSpeaker {
             let startedAt: Double?
             let delay: Double?
             let ramp: RampInfo?
-        }
-        struct TrackInfo: Decodable {
-            let id: String
-            let name: String
-            let url: String
+            let shared: Bool?
         }
         struct RoomState: Decodable {
             let room: String
             let delay: Double
             let live: LiveInfo
-            let track: TrackInfo?
-            let playback: PlaybackInfo
             let hostOnline: Bool
             let speakers: Int
         }
@@ -153,8 +127,9 @@ final class NativeSpeaker {
         let message: String?
     }
 
-    init(enableHardwareAudio: Bool = true) {
+    init(enableHardwareAudio: Bool = true, callPath: Bool = false) {
         self.enableHardwareAudio = enableHardwareAudio
+        self.callPath = callPath
         let core = self.renderCore
         self.audioPipeline = AudioReceivePipeline(renderCore: core) { [weak self] frames, udpActive, leadReady in
             Task { @MainActor [weak self] in
@@ -284,6 +259,7 @@ final class NativeSpeaker {
             "room": parsed.code,
             "name": speakerName,
             "clientId": clientId,
+            "hostSpeaker": callPath,
         ]
 
         let pipeline = audioPipeline!
@@ -341,7 +317,7 @@ final class NativeSpeaker {
     func didBecomeActive() {
         guard connected else { return }
         checkClockContinuity()
-        if liveOn || playingSong || checkingSound || songPlayer.hasLoadedTrack || engine != nil {
+        if liveOn || checkingSound || engine != nil {
             ensureEngineRunning()
         }
         if let connection = socket {
@@ -363,27 +339,16 @@ final class NativeSpeaker {
         liveOn = false
         directUdpActive = false
         rttMs = nil
-        trackName = nil
-        loadingSong = false
-        playingSong = false
-        songPosition = 0
-        songDuration = 0
         checkingSound = false
 
         receiveTask?.cancel()
         pingTask?.cancel()
         statusTask?.cancel()
         udpTask?.cancel()
-        songDownloadTask?.cancel()
-        songPositionTask?.cancel()
-        pauseWorkTask?.cancel()
         receiveTask = nil
         pingTask = nil
         statusTask = nil
         udpTask = nil
-        songDownloadTask = nil
-        songPositionTask = nil
-        pauseWorkTask = nil
 
         udpSocket?.close()
         udpSocket = nil
@@ -392,9 +357,6 @@ final class NativeSpeaker {
         socket = nil
         oldSocket?.close()
 
-        stopSongPlayer()
-        songPlayer.unloadTrack()
-        songPlayer.clearClockOffset()
         audioPipeline.updateConfig { $0.liveOn = false }
         audioPipeline.resetStream(clearTotalFrames: false)
         renderCore.resetAll()
@@ -402,9 +364,6 @@ final class NativeSpeaker {
         syncClock.reset()
         burstPingsRemaining = 0
         currentLiveStartedAt = nil
-        currentTrackId = nil
-        readyTrackId = nil
-        currentPlayback = nil
         pendingBeeps = nil
 
         teardownAudioEngine()
@@ -507,7 +466,6 @@ final class NativeSpeaker {
         currentLiveStartedAt = state.live.startedAt
 
         if state.live.on {
-            stopSongPlayer()
             ensureEngineRunning()
             if !wasLive || startedChanged {
                 audioPipeline.resetStream(clearTotalFrames: false)
@@ -515,7 +473,7 @@ final class NativeSpeaker {
             audioPipeline.updateConfig { cfg in
                 cfg.liveOn = true
                 cfg.phoneSource = state.live.source == "iphone"
-                cfg.speakersCount = state.speakers
+                cfg.shared = state.speakers > 2 || state.live.shared == true
                 cfg.delayMs = delayMs
                 cfg.ramp = ramp
                 cfg.outputLatencyMs = self.cachedOutputLatencyMs
@@ -523,40 +481,13 @@ final class NativeSpeaker {
         } else {
             audioPipeline.updateConfig { cfg in
                 cfg.liveOn = false
-                cfg.speakersCount = state.speakers
+                cfg.shared = state.speakers > 2 || state.live.shared == true
                 cfg.delayMs = delayMs
                 cfg.ramp = nil
             }
             if wasLive {
                 audioPipeline.resetStream(clearTotalFrames: false)
             }
-        }
-
-        if let track = state.track {
-            trackName = track.name
-            if currentTrackId != track.id {
-                currentTrackId = track.id
-                readyTrackId = nil
-                downloadTrack(id: track.id, relativePath: track.url)
-            }
-        } else if currentTrackId != nil {
-            stopSongPlayer()
-            songPlayer.unloadTrack()
-            currentTrackId = nil
-            readyTrackId = nil
-            trackName = nil
-            songDuration = 0
-            songPosition = 0
-        }
-
-        let prevPlayback = currentPlayback
-        currentPlayback = state.playback
-        if !state.live.on, let track = state.track, readyTrackId == track.id {
-            if prevPlayback != state.playback || wasLive {
-                applySongPlayback(state.playback)
-            }
-        } else if state.live.on {
-            playingSong = false
         }
     }
 
@@ -648,9 +579,6 @@ final class NativeSpeaker {
 
         let currentOffset = syncClock.offset
         let synced = syncClock.isSynced
-        if let currentOffset {
-            songPlayer.setClockOffsetMs(currentOffset)
-        }
         audioPipeline.updateConfig { cfg in
             cfg.clockOffsetMs = currentOffset
             cfg.clockSynced = synced
@@ -671,7 +599,6 @@ final class NativeSpeaker {
         lastClockContMs = nowCont
         if abs(contDelta - monoDelta) > 200 {
             syncClock.reset()
-            songPlayer.clearClockOffset()
             burstPingsRemaining = 8
             audioPipeline.updateConfig { cfg in
                 cfg.clockOffsetMs = nil
@@ -697,9 +624,8 @@ final class NativeSpeaker {
             "directUdp": directUdpActive,
         ]
         if let rttMs { payload["rtt"] = rttMs }
-        if let readyTrackId { payload["ready"] = readyTrackId }
         if let startedAt = currentLiveStartedAt { payload["phoneStart"] = startedAt }
-        if liveOn, speakersCount > 2, let lead = audioPipeline.requiredPhoneLeadMs() {
+        if liveOn, audioPipeline.isShared, let lead = audioPipeline.requiredPhoneLeadMs() {
             payload["phoneLead"] = lead
         }
         try? await sendJSON(payload, to: connection)
@@ -737,144 +663,6 @@ final class NativeSpeaker {
         }
     }
 
-    // MARK: - Synced Song File Download & Closed-Loop Playback
-
-    private func downloadTrack(id: String, relativePath: String) {
-        songDownloadTask?.cancel()
-        stopSongPlayer()
-        songPlayer.unloadTrack()
-        guard let baseHTTPURL,
-            let url = URL(string: relativePath, relativeTo: baseHTTPURL)?.absoluteURL
-        else { return }
-
-        loadingSong = true
-        songDownloadTask = Task { [weak self] in
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard let self, !Task.isCancelled, self.currentTrackId == id else { return }
-                guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode), !data.isEmpty else {
-                    self.loadingSong = false
-                    self.error = "Couldn’t download the song from the host."
-                    return
-                }
-
-                let ext = Self.fileExtension(forMime: http.value(forHTTPHeaderField: "Content-Type"), fallbackPath: relativePath)
-                let dst = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("js-speaker-\(id)-\(UUID().uuidString).\(ext)")
-                defer {
-                    try? FileManager.default.removeItem(at: dst)
-                }
-                try data.write(to: dst, options: .atomic)
-
-                let decodedDuration = try await self.songPlayer.loadTrack(from: dst)
-                guard !Task.isCancelled, self.currentTrackId == id else {
-                    self.songPlayer.unloadTrack()
-                    return
-                }
-
-                // Pre-warm AVAudioEngine immediately so Play starts on the exact sample without cold-start delay!
-                self.ensureEngineRunning()
-                self.refreshHardwareOutputLatency()
-                self.songPlayer.setMuted(self.muted)
-                self.songPlayer.setNudgeMs(self.nudgeMs)
-                if let offset = self.syncClock.offset {
-                    self.songPlayer.setClockOffsetMs(offset)
-                }
-
-                self.songDuration = decodedDuration
-                self.loadingSong = false
-                self.readyTrackId = id
-                self.sendStatusSoon()
-
-                if !self.liveOn, let playback = self.currentPlayback {
-                    self.applySongPlayback(playback)
-                }
-            } catch {
-                guard let self, !Task.isCancelled, self.currentTrackId == id else { return }
-                self.loadingSong = false
-            }
-        }
-    }
-
-    private func applySongPlayback(_ playback: PlaybackInfo) {
-        pauseWorkTask?.cancel()
-        pauseWorkTask = nil
-
-        if let offset = syncClock.offset {
-            songPlayer.setClockOffsetMs(offset)
-        } else {
-            songPlayer.clearClockOffset()
-        }
-        songPlayer.setNudgeMs(nudgeMs)
-        songPlayer.setMuted(muted)
-
-        guard playback.playing, songPlayer.hasLoadedTrack else {
-            songPlayer.setSchedule(
-                SongRenderPlayer.Schedule(
-                    playing: false,
-                    startAtServerMs: 0,
-                    offsetSeconds: playback.offset,
-                    pauseAtServerMs: playback.pauseAt
-                )
-            )
-            if playback.pauseAt > 0, let offset = syncClock.offset {
-                let waitMs = (playback.pauseAt - offset) - LiveAudio.monotonicMs
-                if waitMs > 5 && waitMs < 2_000 {
-                    pauseWorkTask = Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(Int(waitMs)))
-                        guard let self, !Task.isCancelled else { return }
-                        self.stopSongPlayer()
-                        self.songPosition = playback.offset
-                    }
-                    return
-                }
-            }
-            stopSongPlayer()
-            songPosition = playback.offset
-            return
-        }
-
-        ensureEngineRunning()
-        refreshHardwareOutputLatency()
-        songPlayer.setSchedule(
-            SongRenderPlayer.Schedule(
-                playing: true,
-                startAtServerMs: playback.startAt,
-                offsetSeconds: max(0, playback.offset),
-                pauseAtServerMs: 0
-            )
-        )
-        playingSong = true
-        startSongPositionUpdater()
-    }
-
-    private func startSongPositionUpdater() {
-        songPositionTask?.cancel()
-        songPositionTask = Task { [weak self] in
-            while let self, !Task.isCancelled, self.playingSong {
-                if let pb = self.currentPlayback, pb.playing {
-                    let serverNow = LiveAudio.monotonicMs + (self.syncClock.offset ?? 0)
-                    let pos = pb.offset + max(0, serverNow - pb.startAt) / 1_000.0
-                    self.songPosition = min(self.songDuration, pos)
-                    if self.syncClock.offset != nil,
-                        (self.songPlayer.didReachEnd || (self.songDuration > 0 && pos >= self.songDuration))
-                    {
-                        self.stopSongPlayer()
-                        break
-                    }
-                }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
-        }
-    }
-
-    private func stopSongPlayer() {
-        songPositionTask?.cancel()
-        songPositionTask = nil
-        songPlayer.stopImmediately()
-        playingSong = false
-    }
-
     // MARK: - AVAudioEngine Setup (Identical Session Config Across Host & Speaker)
 
     private func setupAudioEngineIfNeeded() {
@@ -882,7 +670,12 @@ final class NativeSpeaker {
 
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
+        if callPath {
+            // Voice chat, out of the loudspeaker, without pausing the app being streamed.
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.mixWithOthers, .defaultToSpeaker])
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [])
+        }
         try? session.setPreferredSampleRate(48_000)
         try? session.setPreferredIOBufferDuration(0.010)
         try? session.setActive(true)
@@ -890,25 +683,38 @@ final class NativeSpeaker {
 
         guard let renderFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else { return }
         let liveSrc = renderCore.makeSourceNode(format: renderFormat)
-        let songSrc = songPlayer.makeSourceNode(format: renderFormat)
 
         let avEngine = AVAudioEngine()
         avEngine.attach(liveSrc)
-        avEngine.attach(songSrc)
 
         do {
+            if callPath { try Self.runCallPath(avEngine) }
             if #available(iOS 27.0, macOS 27.0, *) {
                 try avEngine.connectNode(liveSrc, to: avEngine.mainMixerNode, format: renderFormat)
-                try avEngine.connectNode(songSrc, to: avEngine.mainMixerNode, format: renderFormat)
             } else {
                 avEngine.connect(liveSrc, to: avEngine.mainMixerNode, format: renderFormat)
-                avEngine.connect(songSrc, to: avEngine.mainMixerNode, format: renderFormat)
             }
             try avEngine.start()
             engine = avEngine
             liveSourceNode = liveSrc
-            songSourceNode = songSrc
             refreshHardwareOutputLatency()
+            if callPath {
+                Task { [weak self] in
+                    let separate = await CallPathVolume.raiseCallVolume()
+                    self?.callPathNote = separate ? nil
+                        : "This iPhone keeps one volume for calls and music, so it plays along quietly."
+                }
+            }
+            // A call, Siri or a new route stops the engine; start it again.
+            engineChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: avEngine, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let engine = self.engine, !engine.isRunning else { return }
+                    try? engine.start()
+                    self.refreshHardwareOutputLatency()
+                }
+            }
             #if os(iOS)
             if routeChangeObserver == nil {
                 routeChangeObserver = NotificationCenter.default.addObserver(
@@ -926,7 +732,6 @@ final class NativeSpeaker {
             // Headless environment without audio hardware: decode pipeline still runs cleanly.
             engine = nil
             liveSourceNode = nil
-            songSourceNode = nil
         }
     }
 
@@ -950,14 +755,36 @@ final class NativeSpeaker {
             NotificationCenter.default.removeObserver(obs)
             routeChangeObserver = nil
         }
+        if let obs = engineChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            engineChangeObserver = nil
+        }
         guard engine != nil else { return }
         engine?.stop()
         engine = nil
         liveSourceNode = nil
-        songSourceNode = nil
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
+    }
+
+    /// Udit's call-path trick (from his HostSpeaker): voice processing gives this
+    /// app the call volume and ducks other apps. The mic half must run, silently,
+    /// for either to apply.
+    private static func runCallPath(_ engine: AVAudioEngine) throws {
+        let input = engine.inputNode
+        try input.setVoiceProcessingEnabled(true)
+        input.isVoiceProcessingAGCEnabled = false
+        input.isVoiceProcessingInputMuted = true
+        input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+            enableAdvancedDucking: false, duckingLevel: .max)
+        let micFormat = input.outputFormat(forBus: 0)
+        guard micFormat.sampleRate > 0, micFormat.channelCount > 0 else { return }
+        let silent = AVAudioMixerNode()
+        engine.attach(silent)
+        engine.connect(input, to: silent, format: micFormat)
+        silent.outputVolume = 0
+        engine.connect(silent, to: engine.mainMixerNode, format: nil)
     }
 
     private func refreshHardwareOutputLatency() {
@@ -969,7 +796,6 @@ final class NativeSpeaker {
         #else
         cachedOutputLatencyMs = 10.0
         #endif
-        songPlayer.setOutputLatencyMs(cachedOutputLatencyMs)
         audioPipeline.updateConfig { $0.outputLatencyMs = self.cachedOutputLatencyMs }
     }
 
@@ -993,18 +819,6 @@ final class NativeSpeaker {
         return formatted
     }
 
-    private static func fileExtension(forMime mime: String?, fallbackPath: String) -> String {
-        switch mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() {
-        case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
-        case "audio/mp4", "audio/x-m4a": return "m4a"
-        case "audio/aac": return "aac"
-        case "audio/flac": return "flac"
-        case "audio/ogg", "audio/opus": return "ogg"
-        default:
-            let ext = (fallbackPath as NSString).pathExtension
-            return ext.isEmpty ? "mp3" : ext
-        }
-    }
 }
 
 // MARK: - Nonisolated Audio Receive & Opus/PCM Decode Pipeline (Zero @MainActor Hops)
@@ -1018,7 +832,8 @@ final class AudioReceivePipeline: @unchecked Sendable {
         var expectedRoomBytes: [UInt8] = []
         var liveOn = false
         var phoneSource = false
-        var speakersCount: Int = 2
+        /// Every phone plays at capture time + the party delay (else one guest plays as early as it can).
+        var shared = false
         var clockOffsetMs: Double?
         var clockSynced = false
         var nudgeMs: Double = 0
@@ -1075,6 +890,8 @@ final class AudioReceivePipeline: @unchecked Sendable {
     var totalDecodedFramesSnapshot: Int {
         statsMutex.withLock { $0.totalDecodedFrames }
     }
+
+    var isShared: Bool { configMutex.withLock { $0.shared } }
 
     func requiredPhoneLeadMs() -> Int? {
         let now = LiveAudio.monotonicMs
@@ -1213,7 +1030,7 @@ final class AudioReceivePipeline: @unchecked Sendable {
         }
         lastSequence = seq
 
-        let multiShared = cfg.speakersCount > 2 && packet.serverTimestampMs != nil
+        let multiShared = cfg.shared && packet.serverTimestampMs != nil
         if multiShared && !cfg.clockSynced {
             return
         }
@@ -1416,7 +1233,7 @@ final class AudioReceivePipeline: @unchecked Sendable {
             data.count == 24 + frames * channels * 2
         else { return }
 
-        let singlePhone = cfg.phoneSource && cfg.speakersCount <= 2
+        let singlePhone = cfg.phoneSource && !cfg.shared
         let offset = cfg.clockSynced ? cfg.clockOffsetMs : nil
         // Tab audio shares its deadline with host playback, including in a two-device room.
         guard singlePhone || offset != nil else { return }

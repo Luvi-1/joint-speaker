@@ -1,16 +1,9 @@
-// Joint Speaker iPhone app — the only two settings you need to change.
+// Joint Speaker iPhone app — the only settings you need to change.
 
-// A reverse-DNS prefix that's yours. The app, its broadcast extension and
-// their shared App Group all get their IDs from it.
+// A reverse-DNS prefix that's yours. The app's ID is <prefix>.jointspeaker.host.
 JS_BUNDLE_PREFIX = com.udittmishra
 
-// Leave this empty and the app is its own party server: this iPhone hosts,
-// and friends' phones connect to it over Wi-Fi or its Personal Hotspot.
-// To use a server on a computer or online instead, put its address here,
-// host name only (no https://), for example
-//   JS_SERVER_HOST = joint-speaker.onrender.com
-JS_SERVER_HOST =
-
 // Your Apple developer team lives in Local.xcconfig (not uploaded to GitHub),
-// e.g. DEVELOPMENT_TEAM = ABCDE12345. Picking a team in Xcode works too.
+// e.g. DEVELOPMENT_TEAM = ABCDE12345 and, to override the prefix above,
+// JS_BUNDLE_PREFIX = com.yourname. Picking a team in Xcode works too.
 #include? "Local.xcconfig"

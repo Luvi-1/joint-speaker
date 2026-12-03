@@ -69,3 +69,26 @@ test('capture to track telemetry handles the RTP timestamp wrapping across its c
   track.receiver = { getSynchronizationSources: () => [{ timestamp: now, rtpTimestamp: 224 }] };
   assert.equal(track.captureToTrackMs({ synced: true, toLocal: ms => ms }), 60);
 });
+
+test('a guest on the shared deadline asks for data-channel packets as soon as the channel opens', async (t) => {
+  const signals = [];
+  const ctx = { currentTime: 2, state: 'running' };
+  const decoder = {};
+  const live = { prepareWsOpus: async () => decoder, handleOpus() {} };
+  const track = new LiveMediaTrack(100, ctx, null, msg => signals.push(msg.type), () => {}, live, true);
+  t.after(() => track.close());
+  track.session = 'one';
+  track.channel = { readyState: 'open', close() {} };
+  let polled = false;
+  track.receiver = { track: { muted: false }, getStats: async () => { polled = true; return new Map(); } };
+
+  await track.requestPackets();
+  assert.equal(signals.at(-1), 'audio-track-packets');
+  await track.checkReception();
+  assert.equal(polled, false, 'the RTP track is never switched on');
+  assert.equal(track.active, false);
+  live.handleOpus = () => { live.lastPlayout = { start: 2.03, captureMs: 100 }; };
+  track.receivePacket(new ArrayBuffer(24));
+  assert.equal(track.packetMode, true);
+  assert.equal(signals.at(-1), 'audio-track-packets-active');
+});

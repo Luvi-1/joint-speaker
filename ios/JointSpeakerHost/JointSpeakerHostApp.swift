@@ -1,7 +1,6 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 @main
 struct JointSpeakerHostApp: App {
@@ -21,11 +20,6 @@ private struct HostView: View {
         case externalRelay = "External relay"
     }
 
-    private enum MediaTab: String, CaseIterable {
-        case live = "Live audio"
-        case song = "Song file"
-    }
-
     @AppStorage("relayAddress") private var relayAddress = ""
     @AppStorage("joinServerAddress") private var joinServerAddress = ""
     @AppStorage("speakerDisplayName") private var speakerDisplayName = UIDevice.current.name
@@ -33,12 +27,6 @@ private struct HostView: View {
 
     @State private var appMode: AppMode = .host
     @State private var hostKind: HostSourceKind = .direct
-    @State private var mediaTab: MediaTab = {
-        if #available(iOS 27.0, *) {
-            return .live
-        }
-        return .song
-    }()
     @State private var room = HostRoom()
     @State private var speaker = NativeSpeaker()
 
@@ -46,11 +34,8 @@ private struct HostView: View {
     @State private var showingInvite = false
     @State private var confirmingEnd = false
     @State private var showingGuests = false
-    @State private var showingSongImporter = false
     @State private var showingSpeakerSettings = false
     @State private var copiedInvite = false
-    @State private var scrubbingSong = false
-    @State private var scrubValue: Double = 0
 
     @FocusState private var focusedField: Field?
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -125,15 +110,6 @@ private struct HostView: View {
         .sheet(isPresented: $showingInvite) {
             if let invite = room.invite, let code = room.code {
                 inviteSheet(invite: invite, code: code)
-            }
-        }
-        .fileImporter(
-            isPresented: $showingSongImporter,
-            allowedContentTypes: [.audio],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                room.importSong(from: first)
             }
         }
         .onAppear {
@@ -274,12 +250,16 @@ private struct HostView: View {
 
             Divider().overlay(.white.opacity(0.12))
 
-            mediaModeSwitcher
-            if mediaTab == .live {
-                streamControls
-            } else {
-                songControls
+            if room.isDirectHosting {
+                Toggle("Play in sync on this iPhone", isOn: $room.playAlong)
+                    .font(.subheadline)
+                    .accessibilityHint("Plays the party on this iPhone at the same moment as the guests, and turns down the streaming app's own sound")
+                if let note = room.playAlongNote ?? room.hostSpeaker?.callPathNote {
+                    detail(note)
+                }
             }
+
+            streamControls
 
             HStack(spacing: 10) {
                 Button("Invite") { showingInvite = true }
@@ -374,15 +354,6 @@ private struct HostView: View {
         }
     }
 
-    private var mediaModeSwitcher: some View {
-        Picker("Audio source", selection: $mediaTab) {
-            ForEach(MediaTab.allCases, id: \.self) { tab in
-                Text(tab.rawValue).tag(tab)
-            }
-        }
-        .pickerStyle(.segmented)
-    }
-
     private func connectExternalRelay() {
         focusedField = nil
         room.connect(relayAddress)
@@ -427,7 +398,7 @@ private struct HostView: View {
                     ? "Choose the full display, then play audio in Spotify, Apple Music, or YouTube."
                     : "Synchronizing with the room…")
             } else {
-                detail("Live system audio requires iOS 27+. Switch to Song file to play tracks from this iPhone.")
+                detail("Live system audio needs iOS 27 or later.")
             }
         case .choosing, .starting:
             ProgressView(room.captureState == .choosing ? "Choose the full display…" : "Starting audio sharing…")
@@ -452,92 +423,12 @@ private struct HostView: View {
                 detail("Ultra-low-latency 10 ms Opus active.")
             }
 
-            detail("Tip: Turn down this iPhone’s volume if guest speakers are nearby.")
+            detail(room.hostSpeaker != nil
+                ? "This iPhone plays in step with the guests. The streaming app’s own sound is turned down."
+                : "Tip: Turn down this iPhone’s volume if guest speakers are nearby.")
 
             Button("Stop streaming", role: .destructive) { room.stopCapture() }
                 .buttonStyle(PartyPill(primary: true))
-        }
-    }
-
-    @ViewBuilder private var songControls: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if room.uploadingSong {
-                ProgressView("Preparing song…")
-                    .frame(maxWidth: .infinity)
-            } else if let name = room.trackName {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(name)
-                        .font(.headline)
-                        .lineLimit(2)
-                    detail(room.readySubscribersDescription)
-                }
-
-                if room.songDuration > 0 {
-                    VStack(spacing: 4) {
-                        Slider(
-                            value: Binding(
-                                get: { scrubbingSong ? scrubValue : room.songPosition },
-                                set: { scrubValue = $0 }
-                            ),
-                            in: 0 ... max(0.1, room.songDuration)
-                        ) { editing in
-                            if editing {
-                                scrubValue = room.songPosition
-                                scrubbingSong = true
-                            } else {
-                                scrubbingSong = false
-                                room.seekSong(to: scrubValue)
-                            }
-                        }
-                        .accessibilityLabel("Song position")
-
-                        HStack {
-                            Text(Self.formatSeconds(scrubbingSong ? scrubValue : room.songPosition))
-                            Spacer()
-                            Text(Self.formatSeconds(room.songDuration))
-                        }
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        room.togglePlayPauseSong()
-                    } label: {
-                        Label(room.playingSong ? "Pause" : "Play", systemImage: room.playingSong ? "pause.fill" : "play.fill")
-                    }
-                    .buttonStyle(PartyPill(primary: true))
-
-                    Button {
-                        room.seekSong(to: 0)
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                            .accessibilityLabel("Restart song")
-                    }
-                    .buttonStyle(PartyPill())
-                    .frame(width: 62)
-                }
-
-                Toggle("Play on this iPhone", isOn: $room.playLocalAudio)
-                    .font(.subheadline)
-
-                Button {
-                    showingSongImporter = true
-                } label: {
-                    Label("Choose another song", systemImage: "music.note")
-                }
-                .buttonStyle(PartyPill())
-            } else {
-                Button {
-                    showingSongImporter = true
-                } label: {
-                    Label("Choose a song file", systemImage: "music.note.list")
-                }
-                .buttonStyle(PartyPill(primary: true))
-
-                detail("Pick an MP3, M4A, WAV, or FLAC file for sample-locked playback across this iPhone and every guest speaker.")
-            }
         }
     }
 
@@ -569,26 +460,8 @@ private struct HostView: View {
                             Text("Live stream playing")
                                 .font(.headline)
                         }
-                    } else if let song = speaker.trackName {
-                        Text(song)
-                            .font(.headline)
-                            .lineLimit(2)
-                        if speaker.loadingSong {
-                            detail("Loading song…")
-                        } else if speaker.songDuration > 0 {
-                            ProgressView(value: min(speaker.songPosition, speaker.songDuration), total: max(0.1, speaker.songDuration))
-                            HStack {
-                                Text(Self.formatSeconds(speaker.songPosition))
-                                Spacer()
-                                Text(speaker.playingSong ? "Playing" : "Paused")
-                                Spacer()
-                                Text(Self.formatSeconds(speaker.songDuration))
-                            }
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.75))
-                        }
                     } else {
-                        detail(speaker.hostOnline ? "Waiting for the host to play music…" : "Host disconnected — waiting to resume…")
+                        detail(speaker.hostOnline ? "Waiting for the host to stream…" : "Host disconnected — waiting to resume…")
                     }
 
                     if let rtt = speaker.rttMs {
@@ -837,11 +710,6 @@ private struct HostView: View {
             }
             return "Connected"
         }
-    }
-
-    private static func formatSeconds(_ seconds: Double) -> String {
-        let clamped = max(0, seconds.isFinite ? Int(seconds.rounded(.down)) : 0)
-        return String(format: "%d:%02d", clamped / 60, clamped % 60)
     }
 
     private static func displayAuthority(for url: URL) -> String {

@@ -2,26 +2,16 @@ import {
   Clock,
   Scheduler,
   LiveReceiver,
-  FilePlayer,
   packLive,
   unlockAudio,
   resumeAudio,
   releaseAudio,
-  decodeAudio,
 } from './audio.js';
 import { GlyphField } from './glyphs.js';
 import { LiveMediaTrack } from './live-media-track.js';
 import { RealtimeGuest } from './realtime-audio.js';
 
 // ------------------------------------------------------------------ Pure helpers
-
-export function fmtTime(sec) {
-  if (!Number.isFinite(sec) || sec < 0) sec = 0;
-  const total = Math.floor(sec);
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
 
 export function clampNudge(v) {
   const n = Number(v);
@@ -229,17 +219,10 @@ export function initApp() {
     live: null,
     rtc: null,
     mediaTrack: null,
-    file: null,
 
     state: null,
     members: [],
-    loadingId: null,
-    loadPct: 0,
-    loadError: null,
-    loadAbort: null,
-    loadRetryTimer: null,
 
-    tab: canShareTab ? 'live' : 'file',
     playLocal: true,
     startingLive: false,
     capture: null,
@@ -247,10 +230,6 @@ export function initApp() {
     playbackWorkletReady: false,
     playbackWorkletLoading: false,
     playbackWorkletNode: null,
-    upload: null,
-    seeking: false,
-    seekLockUntil: 0,
-    stopSentFor: null,
     pendingCheck: null,
     checkUntil: 0,
 
@@ -449,17 +428,14 @@ export function initApp() {
     S.scheduler.nudgeMs = clampNudge(local.get('js.nudge', 0));
     S.live = new LiveReceiver(S.scheduler);
     S.live.onFeedback = sendStatus;
-    S.file = new FilePlayer(S.scheduler, S.clock);
     attachPlaybackWorklet(ctx, out, S.live);
     ctx.addEventListener('statechange', () => {
       if (!S.role) return;
       S.live.reset();
-      S.file.stop();
+      S.scheduler.stopAll();
       if (ctx.state === 'running') {
         S.scheduler.map = null;
         S.scheduler.updateMap();
-        const st = S.state;
-        if (st?.track && !st.live.on && S.file.trackId === st.track.id) S.file.apply(st.playback);
         schedulePendingCheck();
       }
       render();
@@ -651,7 +627,6 @@ export function initApp() {
       name: S.name,
       audio: S.role === 'host' && !S.playLocal ? 'muted' : S.ctx?.state === 'running' ? 'ready' : 'paused',
       rtt: S.clock.rtt,
-      ready: S.file ? S.file.trackId : null,
       nudge: S.scheduler ? S.scheduler.nudgeMs : 0,
       phoneStart: S.state?.live.startedAt,
       phoneLead: S.live?.phone ? S.live.requiredLead() : null,
@@ -687,7 +662,6 @@ export function initApp() {
         if (m.role === 'host') {
           const roomReplaced = previousRoom && previousRoom !== m.room;
           if (roomReplaced) {
-            abortUpload();
             S.members = [];
             renderMembers();
           }
@@ -716,7 +690,6 @@ export function initApp() {
         break;
       }
       case 'state':
-        S.seekLockUntil = 0;
         applyState(m.state);
         break;
       case 'audio-track-clock':
@@ -794,10 +767,6 @@ export function initApp() {
     }
   }
 
-  function samePlayback(a, b) {
-    return a && b && a.playing === b.playing && a.startAt === b.startAt && a.offset === b.offset && a.pauseAt === b.pauseAt;
-  }
-
   function syncRealtimeGuest(st) {
     const eligible = S.role === 'listener' && !!st.live.rtc && !!st.live.on &&
       !!st.hostOnline && st.speakers >= 2 && typeof RTCPeerConnection !== 'undefined';
@@ -818,27 +787,16 @@ export function initApp() {
     S.rtc?.setActive(st.live.transport === 'opus');
   }
 
-  function abortTrackLoad() {
-    clearTimeout(S.loadRetryTimer);
-    S.loadRetryTimer = null;
-    if (S.loadAbort) {
-      S.loadAbort.abort();
-      S.loadAbort = null;
-    }
-    S.loadingId = null;
-    S.loadPct = 0;
-  }
-
   function applyState(st) {
     const prev = S.state;
     S.state = st;
-    if (!prev && S.role === 'host' && st.track && !st.live.on) S.tab = 'file';
     if (!S.scheduler) return render();
 
     S.live.delay = st.delay;
     S.live.phone = st.live.source === 'iphone';
     S.live.ramp = S.live.phone ? st.live.ramp : null;
-    const single = S.live.phone && st.hostOnline && st.speakers === 2;
+    // A host iPhone that plays along (live.shared) keeps even one guest on the shared deadline.
+    const single = S.live.phone && st.hostOnline && st.speakers === 2 && !st.live.shared;
     const scheduleChanged = single !== S.live.single ||
       prev?.live.transport !== st.live.transport ||
       prev?.live.direct !== st.live.direct;
@@ -847,7 +805,6 @@ export function initApp() {
     const wasLive = !!(prev && prev.live.on);
 
     if (liveOn && (!wasLive || scheduleChanged || prev.live.startedAt !== st.live.startedAt)) {
-      S.file.stop();
       S.scheduler.stopAll();
       S.live.reset();
     } else if (!liveOn && wasLive) {
@@ -860,9 +817,13 @@ export function initApp() {
     if (S.role === 'listener' && liveOn && st.live.transport === 'ws-opus' && (!wasLive || scheduleChanged)) {
       S.live.prepareWsOpus().catch(() => {});
     }
-    const useTrack = S.role === 'listener' && liveOn && single && st.live.audioTrack && !S.scheduler.nudgeMs &&
+    // The RTP track plays as early as it can, which only suits one untuned guest of a host
+    // that plays instantly. Otherwise its unordered data channel feeds the shared deadline.
+    const packetsOnly = !single || !!S.scheduler.nudgeMs;
+    const useTrack = S.role === 'listener' && liveOn && st.live.audioTrack &&
       typeof RTCPeerConnection !== 'undefined' && typeof S.ctx?.createMediaStreamSource === 'function';
-    if (S.mediaTrack && (!useTrack || S.mediaTrack.startedAt !== st.live.startedAt)) {
+    if (S.mediaTrack && (!useTrack || S.mediaTrack.startedAt !== st.live.startedAt ||
+      S.mediaTrack.packetsOnly !== packetsOnly)) {
       S.mediaTrack.close();
       S.mediaTrack = null;
     }
@@ -870,112 +831,10 @@ export function initApp() {
       S.mediaTrack = new LiveMediaTrack(st.live.startedAt, S.ctx, S.out, send, () => {
         S.scheduler.stopAll();
         S.live.reset();
-      }, S.live);
+      }, S.live, packetsOnly);
     }
     syncRealtimeGuest(st);
-
-    const track = st.track;
-    if (!track) {
-      abortTrackLoad();
-      if (S.file.trackId) S.file.clear();
-      S.loadError = null;
-      S.seeking = false;
-      S.seekLockUntil = 0;
-    } else if (track.id !== S.file.trackId && track.id !== S.loadingId) {
-      loadTrack(track);
-    }
-
-    if (!liveOn && track && S.file.trackId === track.id) {
-      const changed = !prev || wasLive || !samePlayback(prev.playback, st.playback) ||
-        !prev.track || prev.track.id !== track.id;
-      if (changed) S.file.apply(st.playback);
-    } else if (!liveOn) {
-      S.file.playback = st.playback;
-    }
     render();
-  }
-
-  async function loadTrack(track, attempt = 0) {
-    abortTrackLoad();
-    const abort = new AbortController();
-    S.loadAbort = abort;
-    S.loadingId = track.id;
-    S.loadPct = 0;
-    S.loadError = null;
-    S.seeking = false;
-    S.seekLockUntil = 0;
-    S.file.clear();
-    render();
-    sendStatus();
-    let decodeStage = false;
-    try {
-      const res = await fetch(track.url, { signal: abort.signal });
-      if (!res.ok) {
-        const err = new Error(`Download failed (${res.status})`);
-        if (res.status === 404) err.noRetry = true;
-        throw err;
-      }
-      const total = Number(res.headers.get('Content-Length')) || 0;
-      let bytes;
-      if (res.body && res.body.getReader && total) {
-        const reader = res.body.getReader();
-        const parts = [];
-        let got = 0;
-        let lastPaint = 0;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          parts.push(value);
-          got += value.length;
-          S.loadPct = Math.min(1, got / total);
-          if (S.loadingId !== track.id || abort.signal.aborted) return;
-          const nowTs = performance.now();
-          if (nowTs - lastPaint > 50 || S.loadPct >= 1) {
-            lastPaint = nowTs;
-            render();
-          }
-        }
-        bytes = new Uint8Array(got);
-        let o = 0;
-        for (const p of parts) {
-          bytes.set(p, o);
-          o += p.length;
-        }
-        bytes = bytes.buffer;
-      } else {
-        bytes = await res.arrayBuffer();
-      }
-      if (S.loadingId !== track.id || abort.signal.aborted) return;
-      S.loadPct = 1;
-      render();
-      decodeStage = true;
-      const buf = await decodeAudio(S.ctx, bytes);
-      if (S.loadingId !== track.id || abort.signal.aborted) return;
-      S.loadingId = null;
-      S.loadAbort = null;
-      S.file.setBuffer(track.id, buf);
-      const st = S.state;
-      if (st && !st.live.on && st.track && st.track.id === track.id) S.file.apply(st.playback);
-    } catch (err) {
-      if (abort.signal.aborted || err?.name === 'AbortError' || S.loadingId !== track.id) return;
-      S.loadAbort = null;
-      if (!decodeStage && !err?.noRetry && attempt < 1 && S.state?.track?.id === track.id && !S.leaving) {
-        S.loadingId = null;
-        S.loadError = 'Download interrupted — retrying…';
-        render();
-        S.loadRetryTimer = setTimeout(() => {
-          S.loadRetryTimer = null;
-          if (!S.leaving && S.state?.track?.id === track.id) loadTrack(track, attempt + 1);
-        }, 1200);
-        return;
-      }
-      S.loadingId = null;
-      S.loadError = decodeStage
-        ? 'Can’t decode this audio format. Try MP3 or M4A.'
-        : 'Couldn’t download song. Check Wi-Fi.';
-    }
-    render();
-    sendStatus();
   }
 
   // ----------------------------------------------------------------- Screens
@@ -1013,14 +872,6 @@ export function initApp() {
     else if (S.role === 'listener') renderListener();
   }
 
-  function readyCount() {
-    const st = S.state;
-    if (!st || !st.track) return { ready: 0, total: 0 };
-    const total = S.members.length || st.speakers || 1;
-    const ready = S.members.filter((m) => m.ready === st.track.id).length;
-    return { ready, total };
-  }
-
   /** Fill-bar sliders: paint the fill from the input's value. */
   function paintBar(wrapper) {
     if (!wrapper) return;
@@ -1041,15 +892,6 @@ export function initApp() {
     }
   }
 
-  function paintHostScrubber(pos, dur) {
-    const clamped = Math.max(0, Math.min(pos, dur || 0));
-    $('#t-pos').textContent = fmtTime(clamped);
-    const seekEl = $('#seek');
-    seekEl.value = dur ? Math.round((clamped / dur) * 1000) : 0;
-    seekEl.setAttribute('aria-valuetext', dur ? `${fmtTime(clamped)} of ${fmtTime(dur)}` : '0:00');
-    paintBar(seekEl.closest('[data-bar]'));
-  }
-
   function renderHost() {
     const st = S.state;
     if (!st) return;
@@ -1061,16 +903,6 @@ export function initApp() {
       ? 'Reconnecting…'
       : plural(st.speakers, 'speaker') + ' connected' + (pausedGuests ? ` · ${pausedGuests} paused` : '');
     $('#host-sub').textContent = subText;
-
-    // Stream / Song
-    for (const b of $$('.seg [data-tab]')) {
-      const selected = b.dataset.tab === S.tab;
-      b.setAttribute('aria-selected', String(selected));
-      b.tabIndex = selected ? 0 : -1;
-    }
-    $('#tab-live').hidden = S.tab !== 'live';
-    $('#tab-file').hidden = S.tab !== 'file';
-    const playingFile = st.track && st.playback.playing && !st.live.on;
 
     // Stream
     const sharing = !!S.capture;
@@ -1084,49 +916,13 @@ export function initApp() {
       const portSuffix = location.port ? `:${location.port}` : '';
       unsupportedEl.textContent = needsLocalhostForTabShare
         ? `To share tab audio over HTTP, open http://localhost${portSuffix} in this browser.`
-        : 'To share a tab, open this page in Chrome on a computer. You can play a song file here.';
+        : 'To share a tab, open this page in Chrome on a computer.';
     }
     const startBtn = $('#live-start');
     startBtn.disabled = S.startingLive;
     startBtn.textContent = S.startingLive ? 'Choose a tab…' : 'Share a tab';
 
-    // Song file
-    $('#upload-box').hidden = !S.upload;
-    if (S.upload) {
-      const pct = Math.round(S.upload.pct * 100);
-      $('#upload-name').textContent = S.upload.name;
-      $('#upload-meter').style.width = `${pct}%`;
-      $('#upload-progress')?.setAttribute('aria-valuenow', String(pct));
-    }
-    const hasTrack = !!st.track && !S.upload;
-    $('#track-box').hidden = !hasTrack;
-    $('#file-empty').hidden = !!st.track || !!S.upload;
-    if (hasTrack) {
-      $('#track-name').textContent = st.track.name;
-      const { ready, total } = readyCount();
-      let readyText = `Ready on ${ready} of ${total}`;
-      if (S.loadingId) readyText = `Loading… ${Math.round(S.loadPct * 100)}%`;
-      if (S.loadError) readyText = S.loadError;
-      if (st.live.on) readyText = 'Paused while streaming';
-      const readyEl = $('#track-ready');
-      readyEl.textContent = readyText;
-      readyEl.classList.toggle('error', !!S.loadError && !st.live.on);
-
-      const pb = $('#play-btn');
-      pb.classList.toggle('playing', !!playingFile);
-      pb.setAttribute('aria-label', playingFile ? 'Pause' : 'Play');
-      const readyToControl = !!(S.file && S.file.buffer);
-      pb.disabled = !readyToControl;
-      $('#restart-btn').disabled = !readyToControl;
-      $('#t-dur').textContent = fmtTime(S.file ? S.file.duration : 0);
-      $('#seek').disabled = !readyToControl;
-      if (readyToControl && !S.seeking && performance.now() >= S.seekLockUntil) {
-        paintHostScrubber(S.file.positionAt(S.clock.now()), S.file.duration);
-      }
-    }
-
     // Settings
-    $('#delay-field').hidden = S.tab !== 'live' && !st.live.on;
     const delayEl = $('#delay');
     if (document.activeElement !== delayEl) {
       delayEl.value = st.delay;
@@ -1159,11 +955,7 @@ export function initApp() {
       let label;
       if (isPaused) label = 'Sound paused';
       else if (m.audio === 'muted') label = 'Muted';
-      else if (S.state?.track && !S.state.live.on) {
-        label = m.ready === S.state.track.id ? 'Song ready' : 'Loading song';
-      } else {
-        label = 'Connected';
-      }
+      else label = 'Connected';
       if (!isPaused && m.audio !== 'muted' && !m.host && typeof m.rtt === 'number') {
         label += ` · ${m.rtt} ms`;
       }
@@ -1174,14 +966,6 @@ export function initApp() {
     names.replaceChildren(...rows);
   }
 
-  function paintListenerSongProgress(st) {
-    const dur = S.file.duration;
-    const pos = Math.max(0, Math.min(S.file.positionAt(S.clock.now()), dur));
-    $('#np-fill').style.width = `${dur ? (pos / dur) * 100 : 0}%`;
-    $('#card-big').textContent = fmtTime(pos);
-    $('#np-dur').textContent = `-${fmtTime(Math.max(0, dur - pos))}`;
-  }
-
   // The listener's card: tiny label on top, one big thin thing in the middle.
   function renderListener() {
     const st = S.state;
@@ -1190,8 +974,7 @@ export function initApp() {
     let big = st.room;
     let foot = 'Waiting for music';
     let right = plural(st.speakers, 'speaker');
-    const hasSong = !!(st.track && !st.live.on);
-    const hostGoneIdle = !st.hostOnline && !st.live.on && !(st.playback.playing && st.track);
+    const hostGoneIdle = !st.hostOnline && !st.live.on;
 
     if (!S.connected) {
       foot = 'Reconnecting…';
@@ -1213,32 +996,13 @@ export function initApp() {
         foot = 'Streaming from host';
         if (st.speakers > 2) top += ' · Multi-speaker sync';
       }
-    } else if (hasSong) {
-      top += st.playback.playing ? ' · Playing' : ' · Paused';
-      foot = st.track.name;
-      right = '';
-      if (S.loadingId) {
-        big = `${Math.round(S.loadPct * 100)}%`;
-        top = 'Loading song';
-      } else if (S.loadError) {
-        big = '!';
-        foot = S.loadError;
-      } else if (!S.file || !S.file.buffer) {
-        big = '0:00';
-      }
     }
 
     $('#card-top').textContent = top;
     $('#now-title').textContent = foot;
-
-    const showSongClock = S.connected && hasSong && !hostGoneIdle && S.file && S.file.buffer && !S.loadingId && !S.loadError;
-    if (showSongClock) {
-      paintListenerSongProgress(st);
-    } else {
-      $('#card-big').textContent = big;
-      $('#np-dur').textContent = right;
-      $('#np-fill').style.width = S.connected && st.live.on && !hostGoneIdle ? '100%' : '0%';
-    }
+    $('#card-big').textContent = big;
+    $('#np-dur').textContent = right;
+    $('#np-fill').style.width = S.connected && st.live.on && !hostGoneIdle ? '100%' : '0%';
     const suspended = !!(S.role && S.ctx && S.ctx.state !== 'running');
     $('#resume').hidden = !(suspended && document.body.dataset.screen === 'listen');
   }
@@ -1272,7 +1036,7 @@ export function initApp() {
 
   function isOnAir() {
     const st = S.state;
-    return !!(S.connected && st && (st.live.on || (st.playback.playing && S.file && S.file.buffer)));
+    return !!(S.connected && st && st.live.on);
   }
 
   let destroyed = false;
@@ -1346,8 +1110,8 @@ export function initApp() {
   }
   rafId = requestAnimationFrame(frame);
 
-  // Runs independently of requestAnimationFrame so end-of-song detection still
-  // works reliably when the host tab is in the background.
+  // Runs independently of requestAnimationFrame so status keeps updating
+  // when the host tab is in the background.
   function slowUpdate() {
     const st = S.state;
     if (document.body.dataset.screen === 'listen') setIslandStatus(syncStatus());
@@ -1368,24 +1132,6 @@ export function initApp() {
       for (const el of $$('.diag')) {
         if (el.textContent !== diagText) el.textContent = diagText;
       }
-    }
-    // Song position (host)
-    if (S.role === 'host' && st && st.track && S.file && S.file.buffer) {
-      const pos = S.file.positionAt(S.clock.now());
-      const dur = S.file.duration;
-      if (!S.seeking && performance.now() >= S.seekLockUntil) {
-        paintHostScrubber(pos, dur);
-      }
-      const key = st.playback.startAt;
-      if (st.playback.playing && !st.live.on && pos >= dur + 0.3 && S.stopSentFor !== key) {
-        S.stopSentFor = key;
-        send({ type: 'stop' });
-      }
-    }
-    // Song position (listener): big thin elapsed time on the card
-    if (S.role === 'listener' && st && st.track && (st.hostOnline || st.playback.playing) &&
-        !st.live.on && S.file && S.file.buffer && !S.loadingId && !S.loadError) {
-      paintListenerSongProgress(st);
     }
     // iOS/Android can suspend or interrupt audio (calls, locking the screen). Offer a tap to resume.
     const suspended = !!(S.role && S.ctx && S.ctx.state !== 'running');
@@ -1595,81 +1341,6 @@ export function initApp() {
     sendStatus();
   }
 
-  // --------------------------------------------------------------- File upload
-
-  function abortUpload({ notify = false } = {}) {
-    const up = S.upload;
-    if (!up) return;
-    S.upload = null;
-    try {
-      up.xhr.abort();
-    } catch {}
-    if (notify) toast('Upload cancelled');
-    render();
-  }
-
-  function uploadFile(f) {
-    if (!f.size) {
-      toast('That file is empty.');
-      return;
-    }
-    if (f.size > 80 * 1024 * 1024) {
-      toast('File too big (max 80 MB)');
-      return;
-    }
-    if (!S.connected || !S.room || !S.hostKey) {
-      toast('Reconnecting — try uploading in a moment.');
-      return;
-    }
-    abortUpload();
-    if (S.capture) stopLive();
-    const name = f.name.replace(/\.[^.]+$/, '').trim() || 'Untitled';
-    const xhr = new XMLHttpRequest();
-    const currentUpload = { name, pct: 0, xhr };
-    S.upload = currentUpload;
-    render();
-
-    xhr.open('POST', `/api/upload?room=${encodeURIComponent(S.room)}&name=${encodeURIComponent(name)}`);
-    xhr.setRequestHeader('Content-Type', f.type || 'application/octet-stream');
-    xhr.setRequestHeader('X-Host-Key', S.hostKey);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total > 0 && S.upload === currentUpload) {
-        currentUpload.pct = Math.min(1, e.loaded / e.total);
-        render();
-      }
-    };
-    xhr.onload = () => {
-      if (S.upload !== currentUpload) return;
-      S.upload = null;
-      if (xhr.status !== 200) {
-        let msg = 'Upload failed. Try again.';
-        try {
-          msg = JSON.parse(xhr.responseText).error || msg;
-        } catch {}
-        toast(msg);
-      }
-      render();
-    };
-    xhr.onerror = () => {
-      if (S.upload !== currentUpload) return;
-      S.upload = null;
-      toast('Upload failed. Check your connection.');
-      render();
-    };
-    xhr.ontimeout = () => {
-      if (S.upload !== currentUpload) return;
-      S.upload = null;
-      toast('Upload timed out. Try again.');
-      render();
-    };
-    xhr.onabort = () => {
-      if (S.upload !== currentUpload) return;
-      S.upload = null;
-      render();
-    };
-    xhr.send(f);
-  }
-
   // -------------------------------------------------------------- Invite link
 
   function applyInviteUrl(base, room, isLocalFallback) {
@@ -1757,14 +1428,10 @@ export function initApp() {
     S.members = [];
     S.inviteLink = null;
     S.inviteLocalFallback = false;
-    S.seeking = false;
-    S.seekLockUntil = 0;
-    S.stopSentFor = null;
     $('#speaker-list').open = false;
     renderMembers();
     clearCodeError();
     renderHome();
-    if (role === 'host') S.tab = canShareTab ? 'live' : 'file';
     if (S.out) S.out.gain.value = role === 'host' && !S.playLocal ? 0 : 1;
     if (role === 'listener') setIslandStatus({ cls: '', text: 'Joining…' });
     connect();
@@ -1775,14 +1442,9 @@ export function initApp() {
     S.startingLive = false;
     S.pendingCheck = null;
     S.checkUntil = 0;
-    S.seeking = false;
-    S.seekLockUntil = 0;
-    S.stopSentFor = null;
     S.everWelcomed = false;
     S.reconnectAttempts = 0;
     clearReconnectTimer();
-    abortUpload();
-    abortTrackLoad();
     stopLive({ notify: false });
     S.mediaTrack?.close(false);
     S.mediaTrack = null;
@@ -1813,7 +1475,6 @@ export function initApp() {
       } catch {}
       S.playbackWorkletNode = null;
     }
-    if (S.file) S.file.clear();
     if (S.role === 'host' && forgetHost) session.set('js.host', null);
     S.role = null;
     S.playLocal = true;
@@ -1829,7 +1490,6 @@ export function initApp() {
     $('#bigqr-img').removeAttribute('src');
     $('#resume').hidden = true;
     S.state = null;
-    S.loadError = null;
     if (S.wakeLock) {
       S.wakeLock.release().catch(() => {});
       S.wakeLock = null;
@@ -1963,7 +1623,6 @@ export function initApp() {
     sheetReturnFocus = document.activeElement;
     const host = S.role === 'host';
     for (const el of $$('#settings .host-only')) el.hidden = !host;
-    if (host) $('#delay-field').hidden = S.tab !== 'live' && !(S.state && S.state.live.on);
     $('#settings-title').textContent = host ? 'Settings' : 'Speaker settings';
     $('#name-field').hidden = host;
     $('#speaker-name').value = deviceName;
@@ -2026,80 +1685,8 @@ export function initApp() {
     });
   }
 
-  for (const b of $$('.seg [data-tab]')) {
-    b.addEventListener('keydown', (e) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
-      e.preventDefault();
-      const tab = e.key === 'Home' ? 'live' : e.key === 'End' ? 'file' : S.tab === 'live' ? 'file' : 'live';
-      const target = $(`#source-${tab}`);
-      target.click();
-      target.focus();
-    });
-    b.addEventListener('click', () => {
-      S.tab = b.dataset.tab;
-      renderHost();
-    });
-  }
-
   $('#live-start').addEventListener('click', () => startLive());
   $('#live-stop').addEventListener('click', () => stopLive());
-  $('#upload-cancel').addEventListener('click', () => abortUpload({ notify: true }));
-
-  for (const input of $$('.file-input')) {
-    input.addEventListener('change', (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = '';
-      if (f) uploadFile(f);
-    });
-  }
-
-  $('#restart-btn').addEventListener('click', () => {
-    if (!S.state || !S.state.track || !S.file?.buffer) return;
-    resumeAudio(S.ctx).catch(() => {});
-    if (S.capture) stopLive();
-    S.seekLockUntil = performance.now() + 600;
-    paintHostScrubber(0, S.file.duration);
-    send({ type: 'play', offset: 0 });
-  });
-
-  $('#play-btn').addEventListener('click', () => {
-    const st = S.state;
-    if (!st || !st.track || !S.file?.buffer) return;
-    resumeAudio(S.ctx).catch(() => {});
-    if (st.playback.playing && !st.live.on) {
-      send({ type: 'pause' });
-    } else {
-      if (S.capture) stopLive();
-      const pos = S.file.positionAt(S.clock.now());
-      const atEnd = S.file.duration && Math.max(st.playback.offset, pos) >= S.file.duration - 0.25;
-      send({ type: 'play', offset: atEnd ? 0 : undefined });
-    }
-  });
-
-  const seek = $('#seek');
-  seek.addEventListener('input', () => {
-    if (!S.file?.buffer) return;
-    S.seeking = true;
-    const targetSec = (Number(seek.value) / 1000) * S.file.duration;
-    $('#t-pos').textContent = fmtTime(targetSec);
-    seek.setAttribute('aria-valuetext', `${fmtTime(targetSec)} of ${fmtTime(S.file.duration)}`);
-    paintBar(seek.closest('[data-bar]'));
-  });
-  seek.addEventListener('change', () => {
-    if (!S.file?.buffer) {
-      S.seeking = false;
-      return;
-    }
-    const targetSec = (Number(seek.value) / 1000) * S.file.duration;
-    S.seeking = false;
-    S.seekLockUntil = performance.now() + 600;
-    send({ type: 'seek', offset: targetSec });
-  });
-  for (const ev of ['pointercancel', 'blur']) {
-    seek.addEventListener(ev, () => {
-      S.seeking = false;
-    });
-  }
 
   const delay = $('#delay');
   delay.addEventListener('input', () => {

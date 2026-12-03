@@ -3,8 +3,6 @@ import { test } from 'node:test';
 import { createDecoder, createEncoder } from 'libopus-wasm';
 import {
   Clock,
-  decodeAudio,
-  FilePlayer,
   LiveReceiver,
   OPUS_QUEUE_MIN,
   OPUS_V2_HEADER_BYTES,
@@ -350,13 +348,13 @@ test('Clock detects sleep/wake clock steps immediately without losing synced sta
   assert.ok(Math.abs(clock.offset - 6500) < 1);
 });
 
-// -------------------------------------------- Scheduler & FilePlayer sync
+// ---------------------------------------------------------- Scheduler sync
 
 test('Scheduler prevents overlapping playback on backwards resync and cleans up future nodes on scheduled pause', (t) => {
   const { ctx, starts, stops, disconnected, scheduler } = playback(t);
   const makeChunk = () => ctx.createBuffer(2, 4800, 48_000); // 100ms
 
-  // Schedule 4 contiguous 100ms file chunks: [1.0, 1.1], [1.1, 1.2], [1.2, 1.3], [1.3, 1.4].
+  // Schedule 4 contiguous 100ms chunks: [1.0, 1.1], [1.1, 1.2], [1.2, 1.3], [1.3, 1.4].
   for (let i = 0; i < 4; i++) {
     assert.equal(scheduler.push(makeChunk(), 1000 + i * 100), true);
   }
@@ -407,45 +405,6 @@ test('Scheduler freezes clock map while suspended/interrupted and honors iOS Blu
   ctx.currentTime = 10; // frozen hardware clock
   scheduler.updateMap();
   assert.equal(scheduler.map, runningMap);
-});
-
-test('FilePlayer plays cleanly with high Bluetooth outputLatency and +280ms timing nudge without dropping', (t) => {
-  const { ctx, starts, scheduler } = playback(t);
-  const clock = new Clock();
-  clock.addSample(0, 5002, 4);
-  clock.addSample(10, 5012, 14);
-  clock.addSample(20, 5022, 24);
-  scheduler.clock = clock;
-
-  // Simulate 250ms Bluetooth speaker latency + +280ms user timing nudge (530ms total lead needed!).
-  ctx.currentTime = 20;
-  ctx.outputLatency = 0.25;
-  scheduler.nudgeMs = 280;
-  scheduler.map = null;
-  scheduler.updateMap();
-
-  const song = ctx.createBuffer(2, 48_000 * 10, 48_000); // 10-second song
-  const player = new FilePlayer(scheduler, clock);
-  t.after(() => player.stop());
-  player.setBuffer('track-1', song);
-
-  // Guest joins 2 seconds into an already-playing song.
-  const nowServer = clock.now();
-  player.apply({ playing: true, startAt: nowServer - 2000, offset: 0, pauseAt: 0 });
-
-  assert.ok(starts.length >= 15, `expected ~2.0s of lookahead chunks queued, got ${starts.length}`);
-  assert.equal(scheduler.stats.drops, 0, 'must not drop chunks in an infinite loop under high latency/nudge');
-  assert.ok(starts[0].when >= ctx.currentTime + 0.02);
-
-  // Simulate a 1.5-second background tab timer stall: 2.0s lookahead keeps audio continuous,
-  // and simulated 4-second sleep recovers immediately in a single tick().
-  ctx.currentTime += 1.5;
-  player.tick();
-  assert.equal(scheduler.stats.drops, 0);
-
-  ctx.currentTime += 4.0;
-  player.tick();
-  assert.ok(scheduler.nextTime > ctx.currentTime + 1.5, 'should immediately refill lookahead after wake');
 });
 
 // ------------------------------------ Opus wrap-around & real libopus RED
@@ -758,9 +717,9 @@ test('CaptureProcessor handles mono, stereo, 5.1 downmix, silence, clipping/NaN,
   assert.equal(idleProc.process([]), false);
 });
 
-// ------------------------------------------- Audio unlock & decode helpers
+// ---------------------------------------------------- Audio unlock helpers
 
-test('resumeAudio, releaseAudio, and decodeAudio handle interrupted state and Promise-only decoders', async () => {
+test('resumeAudio and releaseAudio handle interrupted state', () => {
   let resumed = 0;
   let suspended = 0;
   const listeners = new Map();
@@ -772,7 +731,6 @@ test('resumeAudio, releaseAudio, and decodeAudio handle interrupted state and Pr
     resume() { resumed++; this.state = 'running'; return Promise.resolve(); },
     suspend() { suspended++; this.state = 'suspended'; return Promise.resolve(); },
     addEventListener(ev, fn) { listeners.set(ev, fn); },
-    decodeAudioData: (ab) => Promise.resolve({ length: ab.byteLength, duration: 1 }),
   };
 
   const prevAC = globalThis.AudioContext;
@@ -797,11 +755,6 @@ test('resumeAudio, releaseAudio, and decodeAudio handle interrupted state and Pr
   } finally {
     globalThis.AudioContext = prevAC;
   }
-
-  // decodeAudio works with Promise-only decodeAudioData and rejects empty buffers.
-  const decoded = await decodeAudio(fakeCtx, new ArrayBuffer(16));
-  assert.equal(decoded.length, 16);
-  await assert.rejects(() => decodeAudio(fakeCtx, new ArrayBuffer(0)));
 });
 
 test('Scheduler nudges playbackRate within ±0.3% to correct gentle clock drift and cleans up beeps', (t) => {

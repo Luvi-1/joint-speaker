@@ -26,7 +26,6 @@ final class HostRoom: NSObject {
         let name: String
         let host: Bool
         let audio: String?
-        let ready: String?
         let directUdp: Bool?
     }
 
@@ -40,27 +39,17 @@ final class HostRoom: NSObject {
     private(set) var usingOpus = false
     private(set) var error: String?
 
-    // Song file hosting state
-    private(set) var trackId: String?
-    private(set) var trackName: String?
-    private(set) var uploadingSong = false
-    private(set) var playingSong = false
-    private(set) var songPosition: Double = 0
-    private(set) var songDuration: Double = 0
-
-    var playLocalAudio: Bool = true {
+    /// This iPhone plays along with the guests, in sync, through the call path
+    /// (Udit's trick, see CallPathVolume). Spotify's own early sound is turned down.
+    var playAlong: Bool = UserDefaults.standard.object(forKey: "playAlong") as? Bool ?? true {
         didSet {
-            songPlayer.setVolume(playLocalAudio ? 1.0 : 0.0)
+            UserDefaults.standard.set(playAlong, forKey: "playAlong")
+            if playAlong { startHostSpeaker() } else { stopHostSpeaker() }
         }
     }
-
-    var readySubscribersDescription: String {
-        guard let trackId else { return "" }
-        let guestReady = guestList.filter { $0.ready == trackId }.count
-        let localCount = songPlayer.hasLoadedTrack ? 1 : 0
-        let total = guests + 1
-        return "Ready on \(guestReady + localCount) of \(total)"
-    }
+    /// The call-path player, an ordinary listener of this iPhone's own party.
+    private(set) var hostSpeaker: NativeSpeaker?
+    private(set) var playAlongNote: String?
 
     var invite: URL? {
         guard let address, let code else { return nil }
@@ -76,6 +65,9 @@ final class HostRoom: NSObject {
     }
 
     @ObservationIgnored private var embeddedRelay: EmbeddedRelay?
+    @ObservationIgnored private var directPort: UInt16?
+    @ObservationIgnored private var hostSpeakerTask: Task<Void, Never>?
+    @ObservationIgnored private var silentTicks = 0
     @ObservationIgnored private var socket: RoomSocket?
     private(set) var lastRoom: (address: URL, code: String, key: String)?
     @ObservationIgnored private var currentHostKey: String?
@@ -84,8 +76,6 @@ final class HostRoom: NSObject {
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var sendAudioTask: Task<Void, Never>?
-    @ObservationIgnored private var songTimerTask: Task<Void, Never>?
-    @ObservationIgnored private var songPauseTask: Task<Void, Never>?
     @ObservationIgnored private var audioQueue: AsyncStream<QueuedPacket>.Continuation?
     @ObservationIgnored private var audioRelayState: AudioRelayState?
     @ObservationIgnored private var realtimeAudio: RealtimeAudio?
@@ -96,14 +86,6 @@ final class HostRoom: NSObject {
     @ObservationIgnored private var lastPongMs = -Double.infinity
     @ObservationIgnored private var lastClockMonoMs = LiveAudio.monotonicMs
     @ObservationIgnored private var lastClockContMs = LiveAudio.continuousMs
-
-    // Local synchronized song playback engine on Host iPhone
-    @ObservationIgnored private let songPlayer = SongRenderPlayer()
-    @ObservationIgnored private var localEngine: AVAudioEngine?
-    @ObservationIgnored private var localSongSourceNode: AVAudioSourceNode?
-    @ObservationIgnored private var routeChangeObserver: (any NSObjectProtocol)?
-    @ObservationIgnored private var cachedOutputLatencyMs: Double = 15.0
-    @ObservationIgnored private var currentPlaybackState = EmbeddedRelay.PlaybackSnapshot(playing: false, startAt: 0, offset: 0, pauseAt: 0)
 
     #if canImport(ScreenCaptureKit) && os(iOS) && !targetEnvironment(macCatalyst)
     @ObservationIgnored private var streamBox: AnyObject?
@@ -172,25 +154,12 @@ final class HostRoom: NSObject {
     }
 
     private struct RelayMessage: Decodable {
-        struct Track: Decodable {
-            let id: String
-            let name: String
-            let url: String
-        }
-        struct Playback: Decodable {
-            let playing: Bool
-            let startAt: Double
-            let offset: Double
-            let pauseAt: Double
-        }
         struct Live: Decodable {
             let on: Bool
         }
         struct State: Decodable {
             let speakers: Int
             let hostOnline: Bool?
-            let track: Track?
-            let playback: Playback?
             let live: Live?
         }
         let type: String
@@ -231,7 +200,6 @@ final class HostRoom: NSObject {
                 self.isDirectHosting = true
                 self.syncClock.reset()
                 self.clockSynced = true
-                self.songPlayer.setClockOffsetMs(0)
                 if let snap = relay.currentSnapshot() {
                     self.applyEmbeddedSnapshot(snap)
                 } else {
@@ -258,6 +226,7 @@ final class HostRoom: NSObject {
         guard isDirectHosting || startingDirect else { return }
         code = snapshot.code
         currentHostKey = snapshot.hostKey
+        directPort = snapshot.port
         let discovered = snapshot.lanURLs.compactMap { raw -> URL? in
             var comps = URLComponents(url: raw, resolvingAgainstBaseURL: false)
             comps?.path = "/"
@@ -288,17 +257,12 @@ final class HostRoom: NSObject {
                 name: $0.name,
                 host: false,
                 audio: $0.audio,
-                ready: $0.readyTrackId,
                 directUdp: $0.directUdp
             )
         }
         if guestList != mappedGuests {
             guestList = mappedGuests
         }
-
-        trackId = snapshot.trackId
-        trackName = snapshot.trackName
-        currentPlaybackState = snapshot.playback
     }
 
     // MARK: - External Relay Hosting
@@ -374,8 +338,11 @@ final class HostRoom: NSObject {
     }
 
     func didBecomeActive() {
-        if songPlayer.hasLoadedTrack, localEngine != nil {
-            prepareLocalSongEngine()
+        if let hostSpeaker {
+            hostSpeaker.didBecomeActive()
+        } else {
+            // Finish putting the volume back if stopping in the background couldn't.
+            Task { await CallPathVolume.restore(onlyIfStillQuiet: true) }
         }
         if isDirectHosting, let relay = embeddedRelay, let snap = relay.currentSnapshot() {
             applyEmbeddedSnapshot(snap)
@@ -450,7 +417,6 @@ final class HostRoom: NSObject {
         ending = false
         startingDirect = false
         stopCapture(notify: false)
-        teardownLocalSongEngine(unloadTrack: true)
 
         if let relay = embeddedRelay {
             embeddedRelay = nil
@@ -476,9 +442,6 @@ final class HostRoom: NSObject {
         code = nil
         guests = 0
         guestList = []
-        trackId = nil
-        trackName = nil
-        uploadingSong = false
     }
 
     func endParty() {
@@ -486,7 +449,6 @@ final class HostRoom: NSObject {
         if isDirectHosting, let relay = embeddedRelay {
             ending = true
             stopCapture(notify: false)
-            teardownLocalSongEngine(unloadTrack: true)
             embeddedRelay = nil
             relay.endDirectParty()
             disconnect(keepRoom: false)
@@ -497,7 +459,6 @@ final class HostRoom: NSObject {
         ending = true
         lastRoom = nil
         stopCapture(notify: false)
-        teardownLocalSongEngine(unloadTrack: true)
         Task { [weak self] in
             guard let self else { return }
             await withTaskGroup(of: Void.self) { group in
@@ -561,21 +522,18 @@ final class HostRoom: NSObject {
     /// is corrected. A second pass checks the result and trims what's left.
     func autoTuneSpeakers() {
         guard isDirectHosting, let relay = embeddedRelay, guests > 0, !tuning, !checkingSound, !ending else { return }
-        guard captureState == .idle, !playingSong else {
-            tuneReport = "Pause the music first, then auto-tune."
+        guard captureState == .idle else {
+            tuneReport = "Stop streaming first, then auto-tune."
             return
         }
         tuning = true
         tuneReport = "Listening… keep the room quiet."
         let targets = guestList
-        // Switching the session to record would reconfigure a loaded song engine under it, so rebuild it after.
-        let hadSongEngine = localEngine != nil
-        if hadSongEngine { teardownLocalSongEngine(unloadTrack: false) }
         Task { [weak self] in
             guard let self else { return }
             defer {
                 self.tuning = false
-                self.endTuneAudioSession(restoreSongEngine: hadSongEngine)
+                self.endTuneAudioSession()
             }
             guard await AVAudioApplication.requestRecordPermission() else {
                 self.tuneReport = "Allow microphone access for Joint Speaker in Settings to auto-tune."
@@ -640,332 +598,10 @@ final class HostRoom: NSObject {
         return ClickDetector.robustMedian(errors, minCount: 4)
     }
 
-    private func endTuneAudioSession(restoreSongEngine: Bool) {
+    private func endTuneAudioSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [])
-        if restoreSongEngine {
-            prepareLocalSongEngine()
-        } else {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-        }
-    }
-
-    // MARK: - Song File Hosting & Synchronized Local Playback
-
-    func importSong(from securityScopedURL: URL) {
-        guard code != nil, !uploadingSong else { return }
-        error = nil
-        stopCapture(notify: true)
-        uploadingSong = true
-
-        Task { [weak self] in
-            guard let self else { return }
-            let accessed = securityScopedURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { securityScopedURL.stopAccessingSecurityScopedResource() }
-            }
-
-            let fileName = securityScopedURL.deletingPathExtension().lastPathComponent
-            let ext = securityScopedURL.pathExtension.isEmpty ? "mp3" : securityScopedURL.pathExtension.lowercased()
-
-            let data: Data
-            do {
-                data = try Data(contentsOf: securityScopedURL)
-            } catch {
-                self.uploadingSong = false
-                self.error = "Couldn’t read that audio file."
-                return
-            }
-
-            guard !data.isEmpty else {
-                self.uploadingSong = false
-                self.error = "That audio file is empty."
-                return
-            }
-            guard data.count <= 80 * 1024 * 1024 else {
-                self.uploadingSong = false
-                self.error = "File too big (max 80 MB)."
-                return
-            }
-
-            // Decode into sample-locked 48 kHz stereo PCM & pre-warm engine so Play starts with zero lag
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("js-host-song-\(UUID().uuidString).\(ext)")
-            defer {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-            do {
-                try data.write(to: tempURL, options: .atomic)
-                self.stopLocalSongPlayback()
-                let decodedDuration = try await self.songPlayer.loadTrack(from: tempURL)
-                self.songPlayer.setVolume(self.playLocalAudio ? 1.0 : 0.0)
-                self.songPlayer.setClockOffsetMs(self.isDirectHosting ? 0 : (self.syncClock.offset ?? 0))
-                self.songDuration = decodedDuration
-                self.songPosition = 0
-                self.prepareLocalSongEngine()
-            } catch {
-                self.uploadingSong = false
-                self.error = "This iPhone can’t decode that audio format. Try MP3, M4A, or WAV."
-                return
-            }
-
-            let mime = Self.mimeType(forExtension: ext)
-            if self.isDirectHosting, let relay = self.embeddedRelay {
-                let id = relay.setDirectTrack(name: fileName, mimeType: mime, data: data)
-                self.trackId = id
-                self.trackName = fileName.isEmpty ? "Untitled" : fileName
-                self.uploadingSong = false
-                return
-            }
-
-            // External relay upload via POST /api/upload
-            guard let baseAddress = self.address,
-                let roomCode = self.code,
-                let hostKey = self.currentHostKey,
-                var uploadComps = URLComponents(url: baseAddress, resolvingAgainstBaseURL: false)
-            else {
-                self.uploadingSong = false
-                return
-            }
-            uploadComps.path = "/api/upload"
-            uploadComps.queryItems = [
-                URLQueryItem(name: "room", value: roomCode),
-                URLQueryItem(name: "name", value: fileName.isEmpty ? "Untitled" : fileName),
-            ]
-            guard let uploadURL = uploadComps.url else {
-                self.uploadingSong = false
-                return
-            }
-
-            var req = URLRequest(url: uploadURL)
-            req.httpMethod = "POST"
-            req.setValue(hostKey, forHTTPHeaderField: "x-host-key")
-            req.setValue(mime, forHTTPHeaderField: "Content-Type")
-
-            do {
-                let (respData, resp) = try await URLSession.shared.upload(for: req, from: data)
-                guard let http = resp as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
-                    self.uploadingSong = false
-                    self.error = "Couldn’t upload song to the relay."
-                    return
-                }
-                if let parsed = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any],
-                    let id = parsed["id"] as? String
-                {
-                    self.trackId = id
-                    self.trackName = fileName.isEmpty ? "Untitled" : fileName
-                }
-                self.uploadingSong = false
-            } catch {
-                self.uploadingSong = false
-                self.error = "Song upload failed. Check your Wi-Fi."
-            }
-        }
-    }
-
-    func togglePlayPauseSong() {
-        guard trackId != nil else { return }
-        if playingSong {
-            if isDirectHosting, let relay = embeddedRelay {
-                if let pb = relay.pauseDirect() {
-                    applyPlaybackSchedule(pb)
-                }
-            } else if let connection = socket {
-                Task { [weak self] in try? await self?.send(["type": "pause"], to: connection) }
-            }
-        } else {
-            let resumeOffset = songDuration > 0 && songPosition >= songDuration - 0.05 ? 0 : songPosition
-            if isDirectHosting, let relay = embeddedRelay {
-                if let pb = relay.playDirect(offset: resumeOffset) {
-                    applyPlaybackSchedule(pb)
-                }
-            } else if let connection = socket {
-                Task { [weak self] in try? await self?.send(["type": "play", "offset": resumeOffset], to: connection) }
-            }
-        }
-    }
-
-    func seekSong(to seconds: Double) {
-        guard trackId != nil else { return }
-        let clamped = max(0, min(songDuration > 0 ? songDuration : 86_400, seconds))
-        songPosition = clamped
-        if isDirectHosting, let relay = embeddedRelay {
-            if let pb = relay.seekDirect(to: clamped) {
-                applyPlaybackSchedule(pb)
-            }
-        } else if let connection = socket {
-            Task { [weak self] in try? await self?.send(["type": "seek", "offset": clamped], to: connection) }
-        }
-    }
-
-    private func applyPlaybackSchedule(_ pb: EmbeddedRelay.PlaybackSnapshot) {
-        currentPlaybackState = pb
-        songPauseTask?.cancel()
-        songPauseTask = nil
-
-        let serverOffset = isDirectHosting ? 0 : (syncClock.offset ?? 0)
-        songPlayer.setClockOffsetMs(serverOffset)
-        songPlayer.setVolume(playLocalAudio ? 1.0 : 0.0)
-
-        guard pb.playing, songPlayer.hasLoadedTrack else {
-            songPlayer.setSchedule(
-                SongRenderPlayer.Schedule(
-                    playing: false,
-                    startAtServerMs: 0,
-                    offsetSeconds: pb.offset,
-                    pauseAtServerMs: pb.pauseAt
-                )
-            )
-            if pb.pauseAt > 0 {
-                let waitMs = (pb.pauseAt - serverOffset) - LiveAudio.monotonicMs
-                if waitMs > 5 && waitMs < 2_000 {
-                    songPauseTask = Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(Int(waitMs)))
-                        guard let self, !Task.isCancelled else { return }
-                        self.stopLocalSongPlayback()
-                        self.songPosition = pb.offset
-                    }
-                    return
-                }
-            }
-            stopLocalSongPlayback()
-            songPosition = pb.offset
-            return
-        }
-
-        prepareLocalSongEngine()
-        refreshLocalOutputLatency()
-        songPlayer.setSchedule(
-            SongRenderPlayer.Schedule(
-                playing: true,
-                startAtServerMs: pb.startAt,
-                offsetSeconds: max(0, pb.offset),
-                pauseAtServerMs: 0
-            )
-        )
-        playingSong = true
-        startSongPositionTimer()
-    }
-
-    private func startSongPositionTimer() {
-        songTimerTask?.cancel()
-        songTimerTask = Task { [weak self] in
-            var tick = 0
-            while let self, !Task.isCancelled, self.playingSong {
-                tick &+= 1
-                if tick % 3 == 0 {
-                    self.refreshLocalOutputLatency()
-                }
-                let pb = self.currentPlaybackState
-                if pb.playing {
-                    let serverNow = LiveAudio.monotonicMs + (self.isDirectHosting ? 0 : (self.syncClock.offset ?? 0))
-                    let pos = pb.offset + max(0, serverNow - pb.startAt) / 1_000.0
-                    self.songPosition = self.songDuration > 0 ? min(self.songDuration, pos) : pos
-                    if self.songPlayer.didReachEnd || (self.songDuration > 0 && pos >= self.songDuration) {
-                        self.stopLocalSongPlayback()
-                        if self.isDirectHosting {
-                            self.embeddedRelay?.stopDirect()
-                        } else if let connection = self.socket {
-                            try? await self.send(["type": "stop"], to: connection)
-                        }
-                        break
-                    }
-                }
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-        }
-    }
-
-    private func refreshLocalOutputLatency() {
-        #if os(iOS)
-        let lat = AVAudioSession.sharedInstance().outputLatency * 1_000.0
-        if lat.isFinite, lat >= 0 {
-            cachedOutputLatencyMs = lat
-            songPlayer.setOutputLatencyMs(lat)
-        }
-        #else
-        cachedOutputLatencyMs = 10.0
-        songPlayer.setOutputLatencyMs(10.0)
-        #endif
-    }
-
-    private func prepareLocalSongEngine() {
-        if let engine = localEngine {
-            if !engine.isRunning {
-                #if os(iOS)
-                try? AVAudioSession.sharedInstance().setActive(true)
-                #endif
-                try? engine.start()
-            }
-            refreshLocalOutputLatency()
-            return
-        }
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
-        try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.010)
-        try? session.setActive(true)
-        #endif
-
-        guard let renderFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else { return }
-        let src = songPlayer.makeSourceNode(format: renderFormat)
-        let engine = AVAudioEngine()
-        engine.attach(src)
-        if #available(iOS 27.0, macOS 27.0, *) {
-            try? engine.connectNode(src, to: engine.mainMixerNode, format: renderFormat)
-        } else {
-            engine.connect(src, to: engine.mainMixerNode, format: renderFormat)
-        }
-        if (try? engine.start()) != nil {
-            localEngine = engine
-            localSongSourceNode = src
-            refreshLocalOutputLatency()
-            #if os(iOS)
-            if routeChangeObserver == nil {
-                routeChangeObserver = NotificationCenter.default.addObserver(
-                    forName: AVAudioSession.routeChangeNotification,
-                    object: AVAudioSession.sharedInstance(),
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.refreshLocalOutputLatency()
-                    }
-                }
-            }
-            #endif
-        }
-    }
-
-    private func stopLocalSongPlayback() {
-        songTimerTask?.cancel()
-        songTimerTask = nil
-        songPlayer.stopImmediately()
-        playingSong = false
-    }
-
-    private func teardownLocalSongEngine(unloadTrack: Bool) {
-        songPauseTask?.cancel()
-        songPauseTask = nil
-        stopLocalSongPlayback()
-        if unloadTrack {
-            songPlayer.unloadTrack()
-            songPosition = 0
-            songDuration = 0
-        }
-        if let obs = routeChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-            routeChangeObserver = nil
-        }
-        let hadEngine = localEngine != nil
-        localEngine?.stop()
-        localEngine = nil
-        localSongSourceNode = nil
-        #if os(iOS)
-        if hadEngine, captureState == .idle {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
-        #endif
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: - Clock Loop & External Relay Socket Messages
@@ -1113,25 +749,6 @@ final class HostRoom: NSObject {
                 soundCheckTask = nil
                 checkingSound = false
             }
-            if let track = state.track {
-                trackId = track.id
-                trackName = track.name
-            } else if trackId != nil {
-                trackId = nil
-                trackName = nil
-                stopLocalSongPlayback()
-            }
-            if let pb = state.playback, state.live?.on != true, songPlayer.hasLoadedTrack {
-                let snap = EmbeddedRelay.PlaybackSnapshot(
-                    playing: pb.playing,
-                    startAt: pb.startAt,
-                    offset: pb.offset,
-                    pauseAt: pb.pauseAt
-                )
-                if snap != currentPlaybackState {
-                    applyPlaybackSchedule(snap)
-                }
-            }
         }
 
         if message.type == "pong", let t0 = message.t0, let ts = message.ts {
@@ -1147,8 +764,53 @@ final class HostRoom: NSObject {
             }
             if let updatedOffset = syncClock.offset {
                 audioRelayState?.setClockOffset(updatedOffset)
-                songPlayer.setClockOffsetMs(updatedOffset)
             }
+        }
+    }
+
+    // MARK: - Playing Along on This iPhone
+
+    private func startHostSpeaker() {
+        guard playAlong, isDirectHosting, captureState == .sharing, hostSpeaker == nil,
+            let code, let directPort
+        else { return }
+        let speaker = NativeSpeaker(callPath: true)
+        speaker.speakerName = "This iPhone"
+        hostSpeaker = speaker
+        playAlongNote = nil
+        silentTicks = 0
+        hostSpeakerTask = Task { [weak self] in
+            // The call path can't run without microphone permission, though the mic's sound is never used.
+            guard await AVAudioApplication.requestRecordPermission() else {
+                self?.stopHostSpeaker(note: "Allow the microphone for Joint Speaker in Settings to play along on this iPhone.")
+                return
+            }
+            _ = await CallPathVolume.quietOtherApps()
+            guard let self, !Task.isCancelled, self.hostSpeaker === speaker else { return }
+            speaker.join(addressOrInvite: "127.0.0.1:\(directPort)", roomCode: code)
+        }
+    }
+
+    private func stopHostSpeaker(note: String? = nil) {
+        hostSpeakerTask?.cancel()
+        hostSpeakerTask = nil
+        playAlongNote = note
+        guard let speaker = hostSpeaker else { return }
+        hostSpeaker = nil
+        speaker.leave()
+        Task { await CallPathVolume.restore() }
+    }
+
+    /// Udit's safety net: if the capture goes silent while another app plays,
+    /// the low volume or the call path may be to blame, so stop playing along.
+    private func watchPlayAlong() {
+        guard hostSpeaker != nil, !hasAudio, AVAudioSession.sharedInstance().isOtherAudioPlaying else {
+            silentTicks = 0
+            return
+        }
+        silentTicks += 1
+        if silentTicks >= 16 {  // ~8 s
+            stopHostSpeaker(note: "The stream went silent while this iPhone played along, so it stopped playing along.")
         }
     }
 
@@ -1157,7 +819,6 @@ final class HostRoom: NSObject {
     func chooseCapture() {
         guard canShare else { return }
         error = nil
-        teardownLocalSongEngine(unloadTrack: false)
         #if canImport(ScreenCaptureKit) && os(iOS) && !targetEnvironment(macCatalyst)
         if #available(iOS 27.0, *) {
             let picker = SCContentSharingPicker.shared
@@ -1182,7 +843,7 @@ final class HostRoom: NSObject {
             picker.isActive = true
             picker.present()
         } else {
-            error = "Live system audio sharing requires iOS 27 or later. Use Song file mode on this iPhone, or join from Join Speaker."
+            error = "Live system audio sharing needs iOS 27 or later."
         }
         #else
         error = "System audio sharing requires a physical iPhone."
@@ -1193,6 +854,7 @@ final class HostRoom: NSObject {
         guard captureState != .idle else { return }
         let wasAnnounced = captureState == .sharing
         captureState = .idle
+        stopHostSpeaker()
         hasAudio = false
         usingOpus = false
         lastAudibleMs = -.infinity
@@ -1361,6 +1023,7 @@ final class HostRoom: NSObject {
             directRelay.startDirectLive()
             captureState = .sharing
             usingOpus = true
+            startHostSpeaker()
 
             // Keep hasAudio indicator updated in direct mode (where external clockTask isn't running)
             clockTask?.cancel()
@@ -1368,6 +1031,7 @@ final class HostRoom: NSObject {
                 while let self, !Task.isCancelled, self.captureState == .sharing {
                     let now = LiveAudio.monotonicMs
                     self.hasAudio = now - self.lastAudibleMs < 2_500
+                    self.watchPlayAlong()
                     try? await Task.sleep(for: .milliseconds(500))
                 }
             }
@@ -1451,18 +1115,6 @@ final class HostRoom: NSObject {
         }
     }
     #endif
-
-    private static func mimeType(forExtension ext: String) -> String {
-        switch ext.lowercased() {
-        case "mp3": return "audio/mpeg"
-        case "m4a", "mp4": return "audio/mp4"
-        case "aac": return "audio/aac"
-        case "wav": return "audio/wav"
-        case "ogg", "opus": return "audio/ogg"
-        case "flac": return "audio/flac"
-        default: return "audio/mpeg"
-        }
-    }
 }
 
 #if canImport(ScreenCaptureKit) && os(iOS) && !targetEnvironment(macCatalyst)

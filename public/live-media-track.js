@@ -1,7 +1,7 @@
 // Receive Opus through the browser's native RTP jitter buffer. The WebSocket
 // player stays available until we observe media arriving on the new track.
 export class LiveMediaTrack {
-  constructor(startedAt, ctx, destination, signal, resetPlayback, live) {
+  constructor(startedAt, ctx, destination, signal, resetPlayback, live, packetsOnly = false) {
     this.startedAt = startedAt;
     this.ctx = ctx;
     this.lastContextTime = ctx.currentTime;
@@ -9,6 +9,8 @@ export class LiveMediaTrack {
     this.signal = signal;
     this.resetPlayback = resetPlayback;
     this.live = live;
+    // Skip the RTP track: packets go straight to the shared-deadline player.
+    this.packetsOnly = packetsOnly && !!live;
     this.active = false;
     this.packetMode = false;
     this.closed = false;
@@ -26,6 +28,7 @@ export class LiveMediaTrack {
       this.channel.binaryType = 'arraybuffer';
       this.channel.onmessage = ({data}) => this.receivePacket(data);
       this.channel.onclose = () => { if (this.packetRequestedAt != null) this.close(); };
+      if (this.packetsOnly) this.channel.onopen = () => this.requestPackets().catch(() => this.close());
     }
     peer.onconnectionstatechange = () => {
       if (['failed', 'closed', 'disconnected'].includes(peer.connectionState)) this.close();
@@ -113,6 +116,7 @@ export class LiveMediaTrack {
       return;
     }
     if (this.packetRequestedAt != null && performance.now() - this.packetRequestedAt > 1500) return this.close();
+    if (this.packetsOnly) return;
     this.checking = true;
     try {
       const stats = await this.receiver.getStats();

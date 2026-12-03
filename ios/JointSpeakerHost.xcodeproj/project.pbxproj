@@ -9,7 +9,7 @@
 /* Begin PBXBuildFile section */
 		0C6F7200EA380916DF2A12D1 /* libdatachannel in Frameworks */ = {isa = PBXBuildFile; productRef = 43603AF64081FDD6E10683B8 /* libdatachannel */; };
 		0D1D1CEEF53EF4BAAA02C8DC /* NativeSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEB8179EFAA390DB30445621 /* NativeSpeaker.swift */; };
-		A1C1D1E1F1A2B2C2D2E2F201 /* ClickDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C1D1E1F1A2B2C2D2E2F202 /* ClickDetector.swift */; };
+		14C2831FE9439BA9DD894689 /* SystemVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4CD99326298E860822807F3 /* SystemVolume.swift */; };
 		1CF3078683881F8EEFF99017 /* HostRoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC38205246352FD3E43FF91 /* HostRoom.swift */; };
 		1D032E235E5C16128A2CFBBD /* public in Resources */ = {isa = PBXBuildFile; fileRef = 2759A977D43F5EBCF872EFE9 /* public */; };
 		215F21231018664256440F20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5AF3ED9BFD087B8D0BB83166 /* Assets.xcassets */; };
@@ -17,9 +17,10 @@
 		58D3A637343531B11CFE4990 /* SOURCES.json in Resources */ = {isa = PBXBuildFile; fileRef = 3A9973ADC2BBF5940EF18B7E /* SOURCES.json */; };
 		810A48F0A164E08A2B94F8FF /* SOURCE-NOTICE.txt in Resources */ = {isa = PBXBuildFile; fileRef = C0E9BC5C2B63EA3A9E128B73 /* SOURCE-NOTICE.txt */; };
 		824B5B003F2A4DE139323A78 /* EmbeddedRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 047156AA09DE5D3923EC8139 /* EmbeddedRelay.swift */; };
-		90A43D33E18D865B97074718 /* SongRenderPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9D13482A1F279C5D3BAEB73 /* SongRenderPlayer.swift */; };
+		C1FD488E9651E98F8E19E52B /* SyncClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6412B78E874357AF7D5A99A6 /* SyncClock.swift */; };
 		C2040E1BA19599CBDC112266 /* LiveAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B2921A8DDADD6B95BB66C18 /* LiveAudio.swift */; };
 		C8F92D8DC7E2279740FC82BC /* JointSpeakerHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D3AE85C4FA612E9698CDC8F /* JointSpeakerHostApp.swift */; };
+		D085142233A14F3C98D66669 /* ClickDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D75F9E2CDD49ACA6007380 /* ClickDetector.swift */; };
 		E092F3A72815A9DA575E095D /* RealtimeAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = C83E598DF56D612ECD1B8A8E /* RealtimeAudio.swift */; };
 		E67F07B4601F4230B36EA1C9 /* dist in Resources */ = {isa = PBXBuildFile; fileRef = B80FA82F931D822FFFE99993 /* dist */; };
 		F439AA8320E6C7437159D8E5 /* THIRD-PARTY-LICENSES.txt in Resources */ = {isa = PBXBuildFile; fileRef = 370877DFEA74C05E60D0D770 /* THIRD-PARTY-LICENSES.txt */; };
@@ -33,18 +34,20 @@
 		2D3AE85C4FA612E9698CDC8F /* JointSpeakerHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JointSpeakerHostApp.swift; sourceTree = "<group>"; };
 		370877DFEA74C05E60D0D770 /* THIRD-PARTY-LICENSES.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "THIRD-PARTY-LICENSES.txt"; sourceTree = "<group>"; };
 		3A9973ADC2BBF5940EF18B7E /* SOURCES.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = SOURCES.json; sourceTree = "<group>"; };
-		A1C1D1E1F1A2B2C2D2E2F202 /* ClickDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClickDetector.swift; sourceTree = "<group>"; };
 		3CC38205246352FD3E43FF91 /* HostRoom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRoom.swift; sourceTree = "<group>"; };
 		427BFCC520B765947DF28009 /* LiveOpusTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveOpusTrack.swift; sourceTree = "<group>"; };
+		42D75F9E2CDD49ACA6007380 /* ClickDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClickDetector.swift; sourceTree = "<group>"; };
 		5AF3ED9BFD087B8D0BB83166 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		6412B78E874357AF7D5A99A6 /* SyncClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncClock.swift; sourceTree = "<group>"; };
 		A332FF036CA23FAC7F01F150 /* RoomSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomSocket.swift; sourceTree = "<group>"; };
+		B4CD99326298E860822807F3 /* SystemVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemVolume.swift; sourceTree = "<group>"; };
 		B80FA82F931D822FFFE99993 /* dist */ = {isa = PBXFileReference; lastKnownFileType = folder; name = dist; path = "../node_modules/libopus-wasm/dist"; sourceTree = SOURCE_ROOT; };
-		B9D13482A1F279C5D3BAEB73 /* SongRenderPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongRenderPlayer.swift; sourceTree = "<group>"; };
 		C0E9BC5C2B63EA3A9E128B73 /* SOURCE-NOTICE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "SOURCE-NOTICE.txt"; sourceTree = "<group>"; };
 		C139DCE9E848B4F8B53B41D3 /* JointSpeakerHost.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = JointSpeakerHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C83E598DF56D612ECD1B8A8E /* RealtimeAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealtimeAudio.swift; sourceTree = "<group>"; };
 		D431BA81FC04D9C154D0FF1D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		DEB8179EFAA390DB30445621 /* NativeSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSpeaker.swift; sourceTree = "<group>"; };
+		EB82B58FA4B1CEB10820171D /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -81,8 +84,8 @@
 			isa = PBXGroup;
 			children = (
 				5AF3ED9BFD087B8D0BB83166 /* Assets.xcassets */,
+				42D75F9E2CDD49ACA6007380 /* ClickDetector.swift */,
 				047156AA09DE5D3923EC8139 /* EmbeddedRelay.swift */,
-				A1C1D1E1F1A2B2C2D2E2F202 /* ClickDetector.swift */,
 				3CC38205246352FD3E43FF91 /* HostRoom.swift */,
 				D431BA81FC04D9C154D0FF1D /* Info.plist */,
 				2D3AE85C4FA612E9698CDC8F /* JointSpeakerHostApp.swift */,
@@ -91,10 +94,20 @@
 				DEB8179EFAA390DB30445621 /* NativeSpeaker.swift */,
 				C83E598DF56D612ECD1B8A8E /* RealtimeAudio.swift */,
 				A332FF036CA23FAC7F01F150 /* RoomSocket.swift */,
-				B9D13482A1F279C5D3BAEB73 /* SongRenderPlayer.swift */,
+				6412B78E874357AF7D5A99A6 /* SyncClock.swift */,
+				B4CD99326298E860822807F3 /* SystemVolume.swift */,
 				12F1FC2591704BE4965E306B /* WebRTCNotices */,
 			);
 			path = JointSpeakerHost;
+			sourceTree = "<group>";
+		};
+		D7DF628639FC52B4E4B01B71 /* ios */ = {
+			isa = PBXGroup;
+			children = (
+				EB82B58FA4B1CEB10820171D /* Config.xcconfig */,
+			);
+			name = ios;
+			path = .;
 			sourceTree = "<group>";
 		};
 		E1CC76E2290A21D8C0C1F317 = {
@@ -102,6 +115,7 @@
 			children = (
 				B80FA82F931D822FFFE99993 /* dist */,
 				2759A977D43F5EBCF872EFE9 /* public */,
+				D7DF628639FC52B4E4B01B71 /* ios */,
 				AC37DA74404AA9BD091E33C4 /* JointSpeakerHost */,
 				9E21DF71FD1FB421CF085CC9 /* Products */,
 			);
@@ -140,7 +154,6 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					81D780830511F076B82F2583 = {
-						DevelopmentTeam = KJHLSC8V9Y;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -188,8 +201,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D085142233A14F3C98D66669 /* ClickDetector.swift in Sources */,
 				824B5B003F2A4DE139323A78 /* EmbeddedRelay.swift in Sources */,
-				A1C1D1E1F1A2B2C2D2E2F201 /* ClickDetector.swift in Sources */,
 				1CF3078683881F8EEFF99017 /* HostRoom.swift in Sources */,
 				C8F92D8DC7E2279740FC82BC /* JointSpeakerHostApp.swift in Sources */,
 				C2040E1BA19599CBDC112266 /* LiveAudio.swift in Sources */,
@@ -197,7 +210,8 @@
 				0D1D1CEEF53EF4BAAA02C8DC /* NativeSpeaker.swift in Sources */,
 				E092F3A72815A9DA575E095D /* RealtimeAudio.swift in Sources */,
 				FDFCD0E93CC3540F4D2DC7BD /* RoomSocket.swift in Sources */,
-				90A43D33E18D865B97074718 /* SongRenderPlayer.swift in Sources */,
+				C1FD488E9651E98F8E19E52B /* SyncClock.swift in Sources */,
+				14C2831FE9439BA9DD894689 /* SystemVolume.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -206,12 +220,12 @@
 /* Begin XCBuildConfiguration section */
 		7B85CCDB0905FAE7B95ABD5E /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = EB82B58FA4B1CEB10820171D /* Config.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 6;
-				DEVELOPMENT_TEAM = KJHLSC8V9Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = JointSpeakerHost/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Joint Speaker";
@@ -222,7 +236,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.a2zopen.jointspeaker.host;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JS_BUNDLE_PREFIX).jointspeaker.host";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -351,12 +365,12 @@
 		};
 		C99A46FDF9142585C0E03230 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = EB82B58FA4B1CEB10820171D /* Config.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 6;
-				DEVELOPMENT_TEAM = KJHLSC8V9Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = JointSpeakerHost/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Joint Speaker";
@@ -367,7 +381,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.a2zopen.jointspeaker.host;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JS_BUNDLE_PREFIX).jointspeaker.host";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};

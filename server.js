@@ -1,6 +1,6 @@
 // Joint Speaker — sync server.
 // Serves the web app, keeps a shared clock, relays live audio from the host
-// to every phone in the room, and stores uploaded songs for file playback.
+// to every phone in the room.
 
 import http from 'node:http';
 import { realpathSync } from 'node:fs';
@@ -30,21 +30,16 @@ const PORT = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65
 let boundPort = PORT;
 
 const MAX_ROOMS = 1000;
-const MAX_UPLOAD_BYTES = 80 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const LIVE_HEADER_BYTES = 24;
 const MAX_LIVE_FRAMES = 192000;
 const DEFAULT_ROOM_DELAY_MS = 140;
 const MIN_ROOM_DELAY_MS = 40;
 const MAX_ROOM_DELAY_MS = 5000;
-const PLAY_LEAD_MS = 380; // how far in the future a "play" starts, so every phone can schedule it
-const SEEK_LEAD_MS = 220;
-const PAUSE_LEAD_MS = 100;
 const BEEPS_LEAD_MS = 300;
 const IPHONE_START_DELAY_MS = 45;
 const IPHONE_MIN_DELAY_MS = 25;
 const IPHONE_MAX_DELAY_MS = 240;
-const MAX_TRACK_OFFSET_SEC = 24 * 3600;
 
 /** Server clock: milliseconds, sub-ms precision. Every device syncs to this. */
 const now = () => performance.timeOrigin + performance.now();
@@ -60,14 +55,6 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.mp3': 'audio/mpeg',
-  '.m4a': 'audio/mp4',
-  '.aac': 'audio/aac',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.opus': 'audio/ogg',
-  '.flac': 'audio/flac',
-  '.webm': 'audio/webm',
 };
 
 function normalizeAddress(address) {
@@ -119,7 +106,6 @@ function destroyRoom(room) {
     room.membersTimer = null;
   }
   media.end(room);
-  room.track = null;
 }
 
 function pruneIdleRooms(cutoff) {
@@ -154,8 +140,6 @@ function createRoom() {
     clients: new Set(),
     delay: DEFAULT_ROOM_DELAY_MS,
     live: { on: false },
-    track: null, // { id, name, type, data }
-    playback: { playing: false, startAt: 0, offset: 0, pauseAt: 0 },
     emptySince: null,
     membersTimer: null,
   };
@@ -163,21 +147,11 @@ function createRoom() {
   return room;
 }
 
-function currentPos(room, at = now()) {
-  const pb = room.playback;
-  if (!pb.playing) return pb.offset;
-  return pb.offset + Math.max(0, at - pb.startAt) / 1000;
-}
-
 function publicState(room) {
   return {
     room: room.code,
     delay: room.live.delay ?? room.delay,
     live: room.live,
-    track: room.track
-      ? { id: room.track.id, name: room.track.name, url: `/track/${room.code}/${room.track.id}` }
-      : null,
-    playback: room.playback,
     hostOnline: !!room.host,
     speakers: room.clients.size + (room.host ? 1 : 0),
   };
@@ -253,7 +227,6 @@ function queueMembers(room) {
       host: ws === room.host,
       audio: ws.info.audio,
       rtt: ws.info.rtt,
-      ready: ws.info.ready,
       nudge: ws.info.nudge,
     }));
     send(room.host, { type: 'members', members });
@@ -373,46 +346,12 @@ function handleHostCommand(room, m) {
       }
       if (room.live.source === 'iphone') media.start(room, m.mediaKey);
       else media.end(room);
-      if (room.live.on && room.playback.playing) {
-        room.playback = { playing: false, startAt: 0, offset: currentPos(room, t), pauseAt: t };
-      }
       break;
     case 'media-disable':
       if (!room.media) return;
       media.end(room);
       delete room.live.rtc;
       delete room.live.transport;
-      break;
-    case 'play': {
-      if (!room.track) return;
-      media.end(room);
-      room.live = { on: false };
-      const rawOffset = Number.isFinite(m.offset) ? m.offset : currentPos(room, t);
-      const offset = clamp(rawOffset, 0, MAX_TRACK_OFFSET_SEC);
-      room.playback = { playing: true, startAt: t + PLAY_LEAD_MS, offset, pauseAt: 0 };
-      break;
-    }
-    case 'pause': {
-      if (!room.playback.playing) return;
-      if (t < room.playback.startAt) {
-        room.playback = { playing: false, startAt: 0, offset: room.playback.offset, pauseAt: 0 };
-      } else {
-        const at = t + PAUSE_LEAD_MS;
-        room.playback = { playing: false, startAt: 0, offset: currentPos(room, at), pauseAt: at };
-      }
-      break;
-    }
-    case 'seek': {
-      if (!room.track) return;
-      const rawOffset = Number(m.offset);
-      const offset = Number.isFinite(rawOffset) ? clamp(rawOffset, 0, MAX_TRACK_OFFSET_SEC) : 0;
-      room.playback = room.playback.playing
-        ? { playing: true, startAt: t + SEEK_LEAD_MS, offset, pauseAt: 0 }
-        : { playing: false, startAt: 0, offset, pauseAt: 0 };
-      break;
-    }
-    case 'stop':
-      room.playback = { playing: false, startAt: 0, offset: 0, pauseAt: 0 };
       break;
     case 'beeps':
       broadcast(room, { type: 'beeps', at: t + BEEPS_LEAD_MS, count: 12, interval: 500 });
@@ -474,7 +413,6 @@ function onMessage(ws, data, isBinary) {
     if (typeof m.name === 'string' && m.name.trim()) ws.info.name = m.name.trim().slice(0, 24);
     if (['ready', 'paused', 'muted'].includes(m.audio)) ws.info.audio = m.audio;
     ws.info.rtt = Number.isFinite(m.rtt) && m.rtt >= 0 ? Math.round(m.rtt) : null;
-    ws.info.ready = typeof m.ready === 'string' && m.ready ? m.ready.slice(0, 64) : null;
     ws.info.nudge = Number.isFinite(m.nudge) ? clamp(Math.round(m.nudge), -1000, 1000) : 0;
     if (typeof m.directUdp === 'boolean') {
       const wasDirect = ws.info.directUdp;
@@ -512,125 +450,9 @@ function lanUrls(port = boundPort) {
   return addrsList.map(ip => `http://${ip}:${port}`);
 }
 
-function json(res, status, body, extraHeaders = {}) {
-  const payload = Buffer.from(JSON.stringify(body));
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Length': payload.length,
-    ...extraHeaders,
-  });
-  res.end(payload);
-}
-
 function methodNotAllowed(res, allow) {
   res.writeHead(405, { 'Allow': allow, 'Content-Length': 0 });
   res.end();
-}
-
-function sniffAudioMime(buf, name) {
-  if (buf.length >= 3 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return 'audio/mpeg';
-  if (buf.length >= 2 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return 'audio/mpeg';
-  if (buf.length >= 12 &&
-      buf.subarray(0, 4).equals(Buffer.from('RIFF')) &&
-      buf.subarray(8, 12).equals(Buffer.from('WAVE'))) return 'audio/wav';
-  if (buf.length >= 4 && buf.subarray(0, 4).equals(Buffer.from('fLaC'))) return 'audio/flac';
-  if (buf.length >= 4 && buf.subarray(0, 4).equals(Buffer.from('OggS'))) return 'audio/ogg';
-  if (buf.length >= 8 && buf.subarray(4, 8).equals(Buffer.from('ftyp'))) return 'audio/mp4';
-  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'audio/webm';
-  const ext = path.extname(name).toLowerCase();
-  return MIME[ext]?.startsWith('audio/') ? MIME[ext] : 'application/octet-stream';
-}
-
-function resolveTrackMime(headerType, name, buf) {
-  const clean = String(headerType || '').split(';')[0].trim().toLowerCase();
-  if (clean && clean !== 'application/octet-stream' &&
-      /^(audio\/[a-z0-9.+-]+|video\/(mp4|webm|ogg)|application\/ogg)$/.test(clean)) {
-    return clean;
-  }
-  return sniffAudioMime(buf, name);
-}
-
-async function handleUpload(req, res, url) {
-  const room = rooms.get(String(url.searchParams.get('room') || '').toUpperCase());
-  if (!validHostKey(room, req.headers['x-host-key'])) {
-    req.resume();
-    return json(res, 403, { error: 'Only the host can add songs' }, { 'Connection': 'close' });
-  }
-  const declaredLen = Number(req.headers['content-length']);
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_UPLOAD_BYTES) {
-    req.resume();
-    return json(res, 413, { error: 'File too big (max 80 MB)' }, { 'Connection': 'close' });
-  }
-
-  const chunks = [];
-  let size = 0;
-  let tooBig = false;
-  let aborted = false;
-  const onAbort = () => { aborted = true; };
-  req.on('aborted', onAbort);
-
-  try {
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > MAX_UPLOAD_BYTES) {
-        tooBig = true;
-        break;
-      }
-      chunks.push(chunk);
-    }
-  } catch (err) {
-    if (aborted || req.destroyed || err?.code === 'ECONNRESET' || err?.code === 'ERR_STREAM_PREMATURE_CLOSE') return;
-    throw err;
-  } finally {
-    req.off('aborted', onAbort);
-  }
-
-  if (tooBig) {
-    req.resume();
-    return json(res, 413, { error: 'File too big (max 80 MB)' }, { 'Connection': 'close' });
-  }
-  if (aborted || !req.complete || res.writableEnded) return;
-  if (rooms.get(room.code) !== room) return json(res, 404, { error: 'Party ended' });
-  if (!size) return json(res, 400, { error: 'That file is empty' });
-
-  const rawName = String(url.searchParams.get('name') || 'Untitled').replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  const data = Buffer.concat(chunks, size);
-  room.track = {
-    id: crypto.randomBytes(6).toString('hex'),
-    name: (rawName || 'Untitled').slice(0, 120),
-    type: resolveTrackMime(req.headers['content-type'], rawName, data),
-    data,
-  };
-  media.end(room);
-  room.live = { on: false };
-  room.playback = { playing: false, startAt: 0, offset: 0, pauseAt: 0 };
-  broadcastState(room);
-  json(res, 200, { id: room.track.id });
-}
-
-function parseByteRange(rangeHeader, total) {
-  if (!rangeHeader) return { kind: 'full' };
-  if (!/^bytes=/i.test(rangeHeader)) return { kind: 'full' };
-  const spec = rangeHeader.slice(6).trim();
-  if (!spec || spec.includes(',')) return { kind: 'unsatisfiable' };
-  const match = spec.match(/^(\d*)-(\d*)$/);
-  if (!match || (!match[1] && !match[2])) return { kind: 'unsatisfiable' };
-
-  if (!match[1]) {
-    const suffix = Number(match[2]);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' };
-    return { kind: 'partial', start: Math.max(0, total - suffix), end: total - 1 };
-  }
-
-  const start = Number(match[1]);
-  if (!Number.isSafeInteger(start) || start >= total) return { kind: 'unsatisfiable' };
-  if (!match[2]) return { kind: 'partial', start, end: total - 1 };
-
-  const rawEnd = Number(match[2]);
-  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return { kind: 'unsatisfiable' };
-  return { kind: 'partial', start, end: Math.min(rawEnd, total - 1) };
 }
 
 async function sendBuffer(req, res, status, headers, buf) {
@@ -669,41 +491,6 @@ async function sendBuffer(req, res, status, headers, buf) {
       });
     }
   }
-}
-
-async function handleTrack(req, res, roomCode, trackId) {
-  if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
-  const room = rooms.get(roomCode);
-  const track = room && room.track;
-  if (!track || track.id !== trackId) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
-    return res.end(req.method === 'HEAD' ? undefined : 'Not found');
-  }
-
-  const total = track.data.length;
-  const baseHeaders = {
-    'Content-Type': track.type,
-    'Accept-Ranges': 'bytes',
-    'Cache-Control': 'private, max-age=3600',
-  };
-  const parsed = parseByteRange(req.headers.range, total);
-  if (parsed.kind === 'unsatisfiable') {
-    res.writeHead(416, {
-      ...baseHeaders,
-      'Content-Range': `bytes */${total}`,
-      'Content-Length': 0,
-      'X-Content-Type-Options': 'nosniff',
-    });
-    return res.end();
-  }
-  if (parsed.kind === 'partial') {
-    const slice = track.data.subarray(parsed.start, parsed.end + 1);
-    return sendBuffer(req, res, 206, {
-      ...baseHeaders,
-      'Content-Range': `bytes ${parsed.start}-${parsed.end}/${total}`,
-    }, slice);
-  }
-  return sendBuffer(req, res, 200, baseHeaders, track.data);
 }
 
 async function serveStatic(req, res, pathname) {
@@ -774,10 +561,6 @@ const server = http.createServer(async (req, res) => {
   const isRead = req.method === 'GET' || req.method === 'HEAD';
 
   try {
-    if (p === '/api/upload') {
-      if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
-      return await handleUpload(req, res, url);
-    }
     if (p === '/api/info') {
       if (!isRead) return methodNotAllowed(res, 'GET, HEAD');
       const payload = Buffer.from(JSON.stringify({ lan: lanUrls(), port: boundPort }));
@@ -812,8 +595,6 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-store',
       }, svg);
     }
-    const trackMatch = p.match(/^\/track\/([A-Z]{4})\/([a-f0-9]+)$/);
-    if (trackMatch) return await handleTrack(req, res, trackMatch[1], trackMatch[2]);
     if (isRead) return await serveStatic(req, res, p);
     return methodNotAllowed(res, 'GET, HEAD');
   } catch (err) {
@@ -837,7 +618,6 @@ wss.on('connection', (ws, req) => {
     role: null,
     room: null,
     rtt: null,
-    ready: null,
     nudge: 0,
     directUdp: false,
     udpTokenBytes,
