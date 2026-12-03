@@ -4,10 +4,11 @@
 // their shared App Group all get their IDs from it.
 JS_BUNDLE_PREFIX = com.udittmishra
 
-// Your online server's address, host name only (no https://), for example
+// Leave this empty and the app is its own party server: this iPhone hosts,
+// and friends' phones connect to it over Wi-Fi or its Personal Hotspot.
+// To use a server on a computer or online instead, put its address here,
+// host name only (no https://), for example
 //   JS_SERVER_HOST = joint-speaker.onrender.com
-// With it set, the app opens straight into the party. Leave it empty while
-// testing and the app asks for an address instead (e.g. your Mac on Wi-Fi).
 JS_SERVER_HOST =
 
 // Your Apple developer team lives in Local.xcconfig (not uploaded to GitHub),

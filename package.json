@@ -5,7 +5,8 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test \"test/*.test.js\""
   },
   "engines": {
     "node": ">=18"
@@ -13,5 +14,8 @@
   "dependencies": {
     "qrcode": "^1.5.4",
     "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.1"
   }
 }

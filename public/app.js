@@ -9,6 +9,7 @@ import {
   setSessionType,
   decodeAudio,
 } from './audio.js';
+import { canListen, Ear, makeProbe, locateRound, solveRound } from './calibrate.js';
 import { GlyphField } from './glyphs.js';
 
 // ------------------------------------------------------------------ Helpers
@@ -66,6 +67,9 @@ function hashHue(str) {
   return h % 360;
 }
 
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 // Only Chromium browsers (Chrome, Edge, Brave, Arc…) on a computer can share a
 // tab *with its sound*. Safari and Firefox share the picture but no audio.
@@ -77,6 +81,13 @@ const canShareTab = !!(navigator.mediaDevices && navigator.mediaDevices.getDispl
 const nativeBridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jointSpeaker;
 const inIosApp = !!(window.JointSpeakerNative && nativeBridge);
 const canStream = canShareTab || inIosApp;
+// Newer builds of the iPhone app can also play the party's sound on the
+// streaming iPhone itself (experimental; see ios/JointSpeaker/HostSpeaker.swift).
+const canHostSpeak = inIosApp && Number(window.JointSpeakerNative.version) >= 2;
+// Newer still: while it plays along, the app can do Auto-sync's listening itself.
+const canNativeEar = inIosApp && Number(window.JointSpeakerNative.version) >= 3;
+// The party server is this iPhone app itself (no computer, no internet).
+const hostedHere = inIosApp && ['localhost', '127.0.0.1'].includes(location.hostname);
 let streamHint = $('#stream-hint').textContent; // under the Stream buttons
 function postNative(msg) {
   if (!inIosApp) return;
@@ -160,6 +171,17 @@ const S = {
   pingTimer: null,
   inviteLink: null,
   wakeLock: null,
+
+  // The "Play on this iPhone too" switch: on unless turned off. (Saved under a new
+  // name: an old fault could save it as off without anyone touching it.)
+  hostSpeak: local.get('js.hostSpeak2', true),
+  hostSpeakSent: false, // what the app was last told
+  hostSpeakStatus: 'off', // what the app answered: off, starting, on, mic-denied, failed
+  hostSpeakDetail: '',
+
+  sid: null, // this connection's name during Auto-sync
+  ear: null, // the microphone, while this device listens
+  sync: { phase: 'idle', round: 0, rounds: 2, result: null, centerMs: 0 },
 };
 local.set('js.clientId', S.clientId);
 window.__jointSpeaker = S; // handy for debugging from the console
@@ -277,13 +299,18 @@ function setupAudio(role = S.role) {
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
   analyser.smoothingTimeConstant = 0.5;
+  // Music passes through calGain, which Auto-sync closes while the phones
+  // play their probes; the probes themselves go straight to the speaker.
+  const calGain = ctx.createGain();
   out.connect(loudness.input);
   loudness.output.connect(analyser);
-  analyser.connect(ctx.destination);
+  analyser.connect(calGain);
+  calGain.connect(ctx.destination);
   S.ctx = ctx;
   S.out = out;
   S.loudness = loudness;
   S.analyser = analyser;
+  S.calGain = calGain;
   S.scheduler = new Scheduler(ctx, S.clock, out);
   S.scheduler.nudgeMs = local.get('js.nudge', 0);
   S.live = new LiveReceiver(S.scheduler);
@@ -299,6 +326,9 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && S.role) keepAwake();
+  // Back from Settings: Wi-Fi or the hotspot may have changed this device's
+  // address, and the invite code must lead to the new one.
+  if (document.visibilityState === 'visible' && S.role === 'host' && servedHere && S.inviteLink) setupInvite();
 });
 
 // ------------------------------------------------------------------- Network
@@ -341,6 +371,7 @@ function connect() {
     if (S.ws !== ws) return;
     stopPings();
     setConnected(false);
+    if (syncBusy()) finishCal({ error: 'left' });
     if (S.leaving || e.code === 4000) return;
     setTimeout(() => {
       if (S.ws === ws && !S.leaving) connect();
@@ -358,7 +389,9 @@ function startPings() {
     ping();
     if (++n === 10) {
       clearInterval(S.pingTimer);
-      S.pingTimer = setInterval(ping, 1500);
+      // Often: on a busy network only a few round trips are fast enough to
+      // trust, so the more there are, the sooner the clock is exact.
+      S.pingTimer = setInterval(ping, 500);
     }
   }, 120);
 }
@@ -375,6 +408,9 @@ function sendStatus() {
     rtt: S.clock.rtt,
     ready: S.file ? S.file.trackId : null,
     nudge: S.scheduler ? S.scheduler.nudgeMs : 0,
+    // For Auto-sync: does this device make sound, and can it listen?
+    plays: playsHere(),
+    canHear: canHearHere(),
     // While an iPhone streams, the party's delay is set from these answers.
     need: S.live && S.state && S.state.live.on && (S.role === 'listener' || spotifyLive()) ? S.live.need : null,
     // How playback is going here, for the server's timing report.
@@ -400,6 +436,7 @@ function onMessage(m) {
     case 'welcome':
       S.role = m.role;
       S.room = m.room;
+      S.sid = m.you || null;
       if (m.role === 'host') {
         S.hostKey = m.hostKey;
         session.set('js.host', { room: m.room, hostKey: m.hostKey });
@@ -422,10 +459,16 @@ function onMessage(m) {
       S.members = m.members || [];
       renderMembers();
       renderHost();
+      renderSync();
       break;
     case 'beeps':
       if (S.scheduler && (S.role !== 'host' || S.playLocal)) S.scheduler.beeps(m.at, m.count, m.interval);
       if (S.role === 'listener') toast('Sync test');
+      break;
+    case 'cal':
+      if (m.op === 'run') onCalRun(m);
+      else if (m.op === 'apply') onCalApply(m);
+      else if (m.op === 'done') finishCal(m);
       break;
     case 'level':
       // Loudness of the iPhone's broadcast, ~4 times a second.
@@ -461,18 +504,53 @@ function hostQuiet() {
   return inIosApp && S.role === 'host' && !!(st && st.live.on && st.live.by === 'source');
 }
 
+/** The iPhone sound rules this page wants right now (see setSessionType). */
+function wantedSessionType(st = S.state) {
+  if (S.ear) return 'play-and-record'; // the microphone is listening
+  if (!(inIosApp && S.role === 'host')) return 'playback';
+  // A song plays here too, even in silent mode, in step with every phone.
+  // Otherwise play politely alongside other apps so Spotify keeps going.
+  return st && ((st.track && !st.live.on) || spotifyLive(st)) ? 'playback' : 'ambient';
+}
+
+/** Tells the iPhone app whether this iPhone should play the party's sound too. */
+function syncNativeSpeaker() {
+  if (!canHostSpeak) return;
+  const st = S.state;
+  const want = !!(S.hostSpeak && S.role === 'host' && st && st.live.on && st.live.by === 'source');
+  if (want === S.hostSpeakSent) return;
+  S.hostSpeakSent = want;
+  if (want) S.hostSpeakStatus = 'starting';
+  postNative({ type: 'speaker', on: want, room: S.room, server: location.origin });
+}
+if (canHostSpeak) {
+  window.JointSpeakerNative.onSpeaker = (info) => {
+    S.hostSpeakStatus = String((info && info.status) || 'off');
+    S.hostSpeakDetail = String((info && info.detail) || '');
+    if (S.hostSpeakStatus === 'mic-denied' || S.hostSpeakStatus === 'failed') {
+      // It couldn't start: flip the switch back and say why. Only for now:
+      // the switch is on again the next time the app opens, so one bad start
+      // doesn't leave this iPhone playing ahead of the others for good.
+      S.hostSpeak = false;
+      S.hostSpeakSent = false;
+    } else if (S.hostSpeakStatus === 'off') {
+      S.hostSpeakSent = false;
+    }
+    render();
+  };
+}
+
 function applyState(st) {
   const prev = S.state;
   S.state = st;
+  syncNativeSpeaker();
   if (!prev && S.role === 'host' && st.track && !st.live.on) S.tab = 'file';
   if (!S.scheduler) return render();
 
   // Let go of the audio entirely while this iPhone broadcasts, so coming back
   // to the app can never pause the music it's streaming.
   if (inIosApp && S.role === 'host' && S.ctx) {
-    // A song plays here too, even in silent mode, in step with every phone.
-    // Otherwise play politely alongside other apps so Spotify keeps going.
-    setSessionType((st.track && !st.live.on) || spotifyLive(st) ? 'playback' : 'ambient');
+    setSessionType(wantedSessionType(st));
     if (hostQuiet()) {
       if (S.ctx.state === 'running') S.ctx.suspend?.();
       if (!(prev && prev.live.on && prev.live.by === 'source')) S.srcHeardAt = performance.now();
@@ -483,6 +561,7 @@ function applyState(st) {
 
   S.loudness.setEnabled(!!st.loud);
   S.live.delay = st.delay;
+  S.live.plan = st.delayPlan || null;
   const liveOn = st.live.on;
   const wasLive = !!(prev && prev.live.on);
 
@@ -493,8 +572,11 @@ function applyState(st) {
   } else if (!liveOn && wasLive) {
     S.scheduler.stopAll();
     S.live.reset();
-  } else if (liveOn && prev && Math.abs(prev.delay - st.delay) > 40) {
-    // A big change: jump. Small ones glide in by playing a touch faster or slower.
+  } else if (liveOn && prev && (st.delayPlan
+    ? prev.delayPlan && st.delayPlan.jumpAt !== prev.delayPlan.jumpAt
+    : Math.abs(prev.delay - st.delay) > 40)) {
+    // The delay jumped: start again at the new timing. Smaller changes follow
+    // the shared plan, playing a touch faster or slower, together with every phone.
     S.scheduler.stopAll();
     S.live.reset();
   }
@@ -594,6 +676,7 @@ function setConnected(on) {
 function render() {
   if (S.role === 'host') renderHost();
   else if (S.role === 'listener') renderListener();
+  renderSync();
 }
 
 function readyCount() {
@@ -656,6 +739,20 @@ function renderHost() {
   $('#stream-hint').hidden = !canStream && !sp.available;
   $('#live-unsupported').hidden = canStream || !!sp.available;
   $('#live-tip').hidden = !inIosApp || spotifyOn;
+  // Experimental: this iPhone as a speaker while it streams.
+  const streamingHere = inIosApp && st.live.on && st.live.by === 'source';
+  $('#host-speak-row').hidden = !(canHostSpeak && streamingHere);
+  $('#host-speak').checked = S.hostSpeak;
+  const speakNote = $('#host-speak-note');
+  speakNote.hidden = !(canHostSpeak && streamingHere);
+  const speakText = {
+    starting: 'Starting…',
+    on: 'This iPhone now plays along with the others. Spotify’s own, too-early sound is turned right down; the volume buttons set how loud the party is here. Your normal volume comes back when you stop.',
+    'mic-denied': 'iOS only allows this with the microphone switched on: Settings → Joint Speaker → Microphone. Nothing is recorded.',
+    failed: `Couldn’t start on this iPhone. ${S.hostSpeakDetail}`.trim(),
+  }[S.hostSpeak || S.hostSpeakStatus !== 'on' ? S.hostSpeakStatus : 'off']
+    || 'Off: this iPhone plays Spotify directly, ahead of the others. Turn its volume down, or switch this on.';
+  if (speakNote.textContent !== speakText) speakNote.textContent = speakText;
 
   // Song file
   $('#upload-box').hidden = !S.upload;
@@ -834,11 +931,13 @@ function frame(ts) {
     // Spotify plays here first; the other phones follow as closely as the
     // network allows. Say how close, honestly.
     const gap = S.state.delay;
-    const tip = S.members.length > 1
-      ? `Other phones play ${fmtGap(gap)} after this one`
-      : 'Other phones join in a split second after this one';
+    const tip = S.hostSpeak && S.hostSpeakStatus === 'on'
+      ? 'This iPhone plays in step with the others'
+      : S.members.length > 1
+        ? `Other phones play ${fmtGap(gap)} after this one`
+        : 'Other phones join in a split second after this one';
     if (liveTip.textContent !== tip) liveTip.textContent = tip;
-    liveTip.classList.toggle('warn', gap > 300);
+    liveTip.classList.toggle('warn', gap > 300 && !(S.hostSpeak && S.hostSpeakStatus === 'on'));
     const t = ts / 1000;
     for (let i = 0; i < liveBars.length; i++) {
       const wave = 0.55 + 0.45 * Math.sin(t * 6.5 + i * 0.55) ** 2;
@@ -927,6 +1026,319 @@ function slowUpdate() {
   if (S.role === 'host') {
     const tapText = isMobile ? 'Tap anywhere for sound' : 'Click anywhere for sound';
     setIslandStatus(suspended && S.playLocal && !hostQuiet() ? { cls: 'meh', text: tapText } : null);
+  }
+}
+
+// ---------------------------------------------------------------- Auto-sync
+//
+// One device listens while each phone plays a short probe in turn, then every
+// phone shifts its timing by what the listener measured (see calibrate.js).
+
+const micHere = canListen();
+const probeBuffers = [];
+
+/** Will this device make sound right now? */
+function playsHere() {
+  if (!S.ctx || S.ctx.state !== 'running') return false;
+  return S.role === 'listener' || (S.role === 'host' && S.playLocal && !hostQuiet());
+}
+
+/** Can this device be the one that listens? */
+function canHearHere() {
+  return micHere && !!S.role && !hostQuiet();
+}
+
+/**
+ * While the iPhone app streams and plays along, the app itself listens (its
+ * microphone is on anyway), not this page.
+ */
+function nativeEar() {
+  return canNativeEar && S.hostSpeak && S.hostSpeakStatus === 'on' && hostQuiet();
+}
+
+/** The host's device listens when it can; otherwise any phone with a microphone may. */
+function mayAutoSync() {
+  if (nativeEar()) return S.connected;
+  if (!canHearHere() || !S.connected) return false;
+  return S.role === 'host' || !(S.state && S.state.hostCanHear);
+}
+
+const syncBusy = () => S.sync.phase === 'mic' || S.sync.phase === 'run';
+
+function setSync(patch) {
+  Object.assign(S.sync, patch);
+  renderSync();
+}
+
+async function startAutoSync() {
+  if (S.ear || syncBusy() || !mayAutoSync()) return;
+  if (nativeEar()) {
+    // The app starts the run and does the measuring; this page just watches.
+    setSync({ phase: 'mic', result: null });
+    postNative({ type: 'sync' });
+    clearTimeout(S.sync.watchdog);
+    S.sync.watchdog = setTimeout(() => {
+      if (S.sync.phase === 'mic') finishCal({ error: 'timeout' });
+    }, 8000);
+    return;
+  }
+  setupAudio();
+  S.ctx.resume?.();
+  setSync({ phase: 'mic', result: null });
+  const ear = new Ear(S.ctx);
+  S.ear = ear;
+  try {
+    setSessionType('play-and-record');
+    await ear.open();
+  } catch (err) {
+    if (S.ear === ear) {
+      closeEar();
+      setSync({ phase: 'done', result: { error: err && err.name === 'NotAllowedError' ? 'mic-denied' : 'mic-failed' } });
+    }
+    return;
+  }
+  if (S.ear !== ear) return ear.close(); // left the party meanwhile
+  await S.ctx.resume?.();
+  await sleep(600); // let the sound path settle after the microphone turns on
+  if (S.ear !== ear) return;
+  send({ type: 'cal', op: 'start' });
+  clearTimeout(S.sync.watchdog);
+  S.sync.watchdog = setTimeout(() => {
+    if (S.sync.phase === 'mic') finishCal({ error: 'timeout' });
+  }, 6000);
+}
+
+function closeEar() {
+  if (!S.ear) return;
+  S.ear.close();
+  S.ear = null;
+  setSessionType(wantedSessionType());
+}
+
+/** Fades the music out for the probes, or back in. */
+function muteMusic(on) {
+  if (!S.calGain) return;
+  const g = S.calGain.gain;
+  const t = S.ctx.currentTime;
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(g.value, t);
+  g.linearRampToValueAtTime(on ? 0 : 1, t + (on ? 0.08 : 0.25));
+}
+
+function playProbe(atMs, variant) {
+  const ctx = S.ctx;
+  let buf = probeBuffers[variant];
+  if (!buf) {
+    const probe = makeProbe(ctx.sampleRate, 0.9, variant);
+    buf = ctx.createBuffer(1, probe.samples.length, ctx.sampleRate);
+    buf.getChannelData(0).set(probe.samples);
+    probeBuffers[variant] = buf;
+  }
+  S.scheduler.playAt(buf, atMs, ctx.destination);
+}
+
+/** A round begins: go quiet, play this device's probe on its turn, and listen if we're the ear. */
+function onCalRun(m) {
+  if (!S.scheduler) return;
+  clearTimeout(S.sync.watchdog);
+  muteMusic(true);
+  if (playsHere()) for (const turn of m.turns || []) playProbe(turn.at, turn.variant);
+  setSync({ phase: 'run', round: m.round, rounds: m.rounds || 2, result: null });
+  const untilEnd = S.clock.toLocal(m.end) - performance.now();
+  if (m.listen && S.ear) {
+    S.ear.start();
+    clearTimeout(S.sync.timer);
+    S.sync.timer = setTimeout(() => hearRound(m), Math.max(0, untilEnd + 300));
+  }
+  // Never stay quiet if the closing message gets lost.
+  clearTimeout(S.sync.unmute);
+  S.sync.unmute = setTimeout(() => finishCal({ error: 'timeout' }), Math.max(0, untilEnd) + 14000);
+}
+
+/** The ear's part: find each phone's probe in the recording and report how late it was. */
+async function hearRound(m) {
+  const ear = S.ear;
+  if (!ear) return;
+  const { startFrame, samples } = ear.take();
+  const rate = S.ctx.sampleRate;
+  const probes = [makeProbe(rate, 1, 0), makeProbe(rate, 1, 1)];
+  // The microphone adds its own delay to everything it hears. The first round
+  // searches wide enough not to care; the second, narrow one is centred on
+  // where the first round found the reference.
+  const centre = m.round === 0 ? 0 : S.sync.centerMs;
+  const turns = m.listen.order.map((turn) => ({
+    sid: turn.sid,
+    variant: turn.variant,
+    expectAt: S.scheduler.serverToCtx(turn.at + centre) * rate - startFrame,
+  }));
+  await sleep(0); // let the screen update before the heavy step
+  const slots = locateRound(samples, probes, turns, m.listen.ref, m.listen.beforeMs, m.listen.afterMs).map((hit) => ({
+    sid: hit.sid,
+    ms: hit.ms + centre,
+    snr: hit.snr,
+    heard: hit.heard,
+  }));
+  if (S.ear !== ear) return;
+  const solved = solveRound(slots, m.listen.ref);
+  if (m.round === 0) {
+    const refs = slots.filter((x) => x.heard && (solved.ref === 'middle' || x.sid === m.listen.ref)).map((x) => x.ms);
+    refs.sort((a, b) => a - b);
+    S.sync.centerMs = refs.length ? refs[refs.length >> 1] : 0;
+  }
+  S.sync.heard = slots; // handy for debugging from the console
+  send({
+    type: 'cal',
+    op: 'result',
+    id: m.id,
+    round: m.round,
+    ref: solved.ref,
+    drift: solved.drift,
+    rows: solved.rows.map((r) => ({ sid: r.sid, delta: r.delta, snr: Math.round(r.snr) })),
+  });
+}
+
+/** The listener measured this device: shift its timing by `delta` ms (+ means play earlier). */
+function onCalApply(m) {
+  if (!S.scheduler || typeof m.delta !== 'number') return;
+  setNudge(S.scheduler.nudgeMs + m.delta);
+  retime();
+}
+
+function setNudge(v) {
+  v = clamp(Math.round(v * 10) / 10, -1500, 1500);
+  if (S.scheduler) S.scheduler.nudgeMs = v;
+  local.set('js.nudge', v);
+  paintNudge(v);
+  sendStatus();
+}
+
+/** Start the queued sound afresh, at this device's new timing. */
+function retime() {
+  if (!S.scheduler) return;
+  S.scheduler.stopAll();
+  S.live.reset();
+  S.file.retime();
+}
+
+function finishCal(result) {
+  clearTimeout(S.sync.timer);
+  clearTimeout(S.sync.unmute);
+  clearTimeout(S.sync.watchdog);
+  const wasEar = !!S.ear;
+  const wasBusy = syncBusy();
+  closeEar();
+  muteMusic(false);
+  if (!wasBusy && !(result && result.rows && result.rows.length)) return;
+  const shown = { error: result.error || null, rows: result.rows || [], ref: result.ref || 'listener' };
+  setSync({ phase: 'done', result: shown });
+  if (wasEar || !$('#sync').hidden) return;
+  // A phone that only took part: say how it went for this phone.
+  const mine = shown.rows.find((r) => r.sid === S.sid);
+  if (shown.error) return;
+  if (mine && mine.ok) toast('In sync');
+  else if (mine) toast('Couldn’t hear this phone. Turn it up, move closer, and sync again.', 6500);
+}
+
+const SYNC_ERRORS = {
+  'mic-denied': 'Auto-sync needs the microphone. Allow it for this page, then try again.',
+  'mic-failed': 'Couldn’t use the microphone on this device.',
+  alone: 'No other phone is playing yet. Invite some, then try again.',
+  unheard: 'Couldn’t hear any phone. Turn them up, bring them closer, and try again.',
+  busy: 'Auto-sync is already running.',
+  'host-only': 'The host’s device does the listening. Ask the host to tap Sync.',
+  left: 'The connection dropped. Try again.',
+  cancelled: 'Stopped.',
+  timeout: 'That took too long. Try again.',
+};
+
+function syncSummary(r) {
+  if (r.error) return { text: SYNC_ERRORS[r.error] || 'Something went wrong. Try again.', good: false };
+  const ok = r.rows.filter((x) => x.ok);
+  const miss = r.rows.filter((x) => !x.ok);
+  const n = r.rows.length;
+  if (miss.length) {
+    const names = miss.map((x) => x.name).join(', ');
+    return {
+      text: `${ok.length} of ${n} speakers in sync. Couldn’t hear ${names}: turn ${miss.length > 1 ? 'them' : 'it'} up, move closer, and try again.`,
+      good: false,
+    };
+  }
+  const worst = Math.max(0, ...ok.map((x) => Math.abs(x.left || 0)));
+  return { text: `All ${n} speakers in sync, within ${Math.max(1, Math.ceil(worst))} ms of each other.`, good: true };
+}
+
+function syncRowText(x, ref) {
+  if (!x.ok) return 'not heard';
+  if (x.ear && ref === 'listener') return 'reference';
+  const ms = Math.round(x.moved);
+  if (Math.abs(ms) < 2) return 'already close';
+  return ms > 0 ? `${ms} ms earlier` : `${-ms} ms later`;
+}
+
+function renderSync() {
+  const sy = S.sync;
+  const host = S.role === 'host';
+  const busy = syncBusy();
+  const may = mayAutoSync();
+
+  // A dot on the host's Sync button while some speaker hasn't been lined up.
+  const speakers = S.members.filter((m) => m.plays);
+  const unsynced = speakers.filter((m) => !m.synced && !(m.host && sy.result && !sy.result.error));
+  $('#sync-flag').hidden = !(host && may && speakers.length > 1 && unsynced.some((m) => !m.host) && !busy);
+
+  if ($('#sync').hidden) return;
+  const btn = $('#autosync-btn');
+  btn.hidden = !may && !busy;
+  btn.disabled = busy;
+  btn.textContent = busy
+    ? sy.phase === 'mic' ? 'Getting ready…' : `Listening… ${sy.round + 1} of ${sy.rounds}`
+    : sy.result && !sy.result.error ? 'Auto-sync again' : 'Auto-sync';
+
+  const note = $('#sync-note');
+  const list = $('#sync-list');
+  let text;
+  let good = false;
+  let rows = [];
+  if (busy) {
+    text = 'Each speaker plays a short sound in turn. Keep them close to this device and the room fairly quiet.';
+  } else if (sy.result) {
+    ({ text, good } = syncSummary(sy.result));
+    rows = sy.result.error ? [] : sy.result.rows;
+  } else if (may) {
+    const n = Math.max(2, S.state ? S.state.speakers : 2);
+    text = `Put every phone next to this ${inIosApp ? 'iPhone' : 'device'}, volume up. Each plays a short sound; this ${inIosApp ? 'iPhone' : 'device'} listens and lines them all up. About ${Math.round(5 + 1.4 * n)} seconds.`;
+  } else if (canHearHere()) {
+    // A phone with a microphone, while the host's device has one too.
+    text = 'The host’s device lines up every phone automatically: ask the host to tap Sync.';
+  } else if (S.role === 'host' && hostQuiet() && canNativeEar && (hostedHere || !window.isSecureContext)) {
+    // Friends' phones are on a plain Wi-Fi page and can't listen; this iPhone can, once it plays along.
+    text = 'Turn on “Play on this iPhone too” first. Then this iPhone can listen and line up every phone.';
+  } else if (!window.isSecureContext) {
+    text = S.role === 'host'
+      ? 'Auto-sync listens with a microphone, which phones only allow on a secure (https) page. Open this party on the computer that runs Joint Speaker, at localhost, and tap Sync there. Or set each phone by hand below.'
+      : 'On this network only the host’s device can listen: ask the host to tap Sync. Or set this phone by hand below.';
+  } else if (S.role === 'host') {
+    text = hostQuiet()
+      ? 'While this iPhone streams, another phone does the listening: tap Sync on any other phone.'
+      : 'This device has no microphone to listen with. Tap Sync on any other phone, or set the timing by hand below.';
+  } else if (S.state && S.state.hostCanHear) {
+    text = 'The host’s device lines up every phone automatically: ask the host to tap Sync.';
+  } else {
+    text = 'This device has no microphone to listen with. Tap Sync on another phone, or set the timing by hand below.';
+  }
+  if (note.textContent !== text) note.textContent = text;
+  note.classList.toggle('good', good);
+  list.hidden = !rows.length;
+  list.textContent = '';
+  for (const x of rows) {
+    const li = document.createElement('li');
+    li.classList.toggle('miss', !x.ok);
+    const name = document.createElement('span');
+    name.textContent = x.sid === S.sid ? `${x.name} (this device)` : x.name;
+    const what = document.createElement('span');
+    what.textContent = syncRowText(x, sy.result.ref);
+    li.append(name, what);
+    list.append(li);
   }
 }
 
@@ -1116,20 +1528,31 @@ function uploadFile(f) {
 
 // -------------------------------------------------------------- Invite link
 
+// True when the party's server runs on this very device (the iPhone app, or a
+// computer's own browser): the invite must then carry this device's address.
+const servedHere = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
 async function setupInvite() {
   let base = location.origin;
-  const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-  if (isLocal) {
+  if (servedHere) {
+    let reachable = false;
     try {
       const info = await (await fetch('/api/info')).json();
-      if (info.lan && info.lan.length) base = info.lan[0];
+      if (info.lan && info.lan.length) {
+        base = info.lan[0];
+        reachable = true;
+      }
     } catch {}
+    // The party runs on this device; with no network, nobody else can reach it.
+    S.unreachable = !reachable;
   }
   S.inviteLink = `${base}/?r=${S.room}`;
   const qrSrc = `/qr.svg?text=${encodeURIComponent(S.inviteLink)}`;
   $('#qr').src = qrSrc;
   $('#bigqr-img').src = qrSrc;
-  $('#bigqr-link').textContent = `or go to ${base.replace(/^https?:\/\//, '')} and enter`;
+  $('#bigqr-link').textContent = S.unreachable
+    ? `No network yet. ${inIosApp ? 'Join Wi-Fi, or turn on Personal Hotspot and let friends join it.' : 'Connect this computer to Wi-Fi.'} Then open Invite again.`
+    : `or go to ${base.replace(/^https?:\/\//, '')} and enter`;
   $('#bigqr-code').textContent = S.room;
   $('#copy-link-text').textContent = canShare() ? 'Share link' : 'Copy link';
 }
@@ -1142,6 +1565,7 @@ function canShare() {
 let bigQrReturnFocus = null;
 function openBigQr() {
   if (!S.inviteLink) return;
+  if (servedHere) setupInvite(); // this device's address may have changed (Wi-Fi to hotspot)
   bigQrReturnFocus = document.activeElement;
   $('#bigqr').hidden = false;
   $('#bigqr-close').focus();
@@ -1170,6 +1594,12 @@ function startSession(role, room, hostKey) {
 
 function leave() {
   S.leaving = true;
+  if (syncBusy()) {
+    send({ type: 'cal', op: 'cancel' });
+    finishCal({ error: 'cancelled' });
+  }
+  S.sync = { phase: 'idle', round: 0, rounds: 2, result: null, centerMs: 0 };
+  closeSync();
   stopLive({ notify: false });
   if (S.ws) {
     try {
@@ -1186,6 +1616,7 @@ function leave() {
   }
   S.role = null;
   S.state = null;
+  syncNativeSpeaker(); // the party is over here: this iPhone's own speaker stops too
   S.loadingId = null;
   S.loadError = null;
   if (S.wakeLock) S.wakeLock.release().catch(() => {});
@@ -1258,14 +1689,11 @@ $('#resume-host-btn').addEventListener('click', () => {
   startSession('host', saved.room, saved.hostKey);
 });
 
-// Settings sheet (host) / Timing sheet (phones)
+// Settings sheet (host)
 let sheetReturnFocus = null;
 function openSheet() {
   sheetReturnFocus = document.activeElement;
-  const host = S.role === 'host';
-  for (const el of $$('#settings .host-only')) el.hidden = !host;
-  if (host) $('#delay-field').hidden = inIosApp || spotifyLive() || (S.tab !== 'live' && !(S.state && S.state.live.on));
-  $('#settings-title').textContent = host ? 'Settings' : 'Timing';
+  $('#delay-field').hidden = inIosApp || spotifyLive() || (S.tab !== 'live' && !(S.state && S.state.live.on));
   $('#settings').hidden = false;
   $('#settings-close').focus();
 }
@@ -1275,11 +1703,32 @@ function closeSheet() {
   if (sheetReturnFocus && sheetReturnFocus.focus) sheetReturnFocus.focus();
 }
 $('#settings-btn').addEventListener('click', openSheet);
-$('#timing-btn').addEventListener('click', openSheet);
 $('#settings-close').addEventListener('click', closeSheet);
 $('#settings').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeSheet();
 });
+
+// Sync sheet (host and phones): Auto-sync, test clicks, timing by hand.
+let syncReturnFocus = null;
+function openSync() {
+  syncReturnFocus = document.activeElement;
+  for (const el of $$('#sync .host-only')) el.hidden = S.role !== 'host';
+  $('#sync').hidden = false;
+  renderSync();
+  $('#sync-close').focus();
+}
+function closeSync() {
+  if ($('#sync').hidden) return;
+  $('#sync').hidden = true;
+  if (syncReturnFocus && syncReturnFocus.focus) syncReturnFocus.focus();
+}
+$('#sync-btn').addEventListener('click', openSync);
+$('#timing-btn').addEventListener('click', openSync);
+$('#sync-close').addEventListener('click', closeSync);
+$('#sync').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeSync();
+});
+$('#autosync-btn').addEventListener('click', startAutoSync);
 
 for (const b of $$('[data-leave]')) {
   b.addEventListener('click', () => {
@@ -1366,29 +1815,41 @@ $('#beeps-btn').addEventListener('click', () => {
 });
 
 $('#local-toggle').addEventListener('change', (e) => setPlayLocal(e.target.checked));
+$('#host-speak').addEventListener('change', (e) => {
+  S.hostSpeak = e.target.checked;
+  local.set('js.hostSpeak2', S.hostSpeak);
+  if (!S.hostSpeak) S.hostSpeakStatus = 'off';
+  syncNativeSpeaker();
+  renderHost();
+});
 $('#loud-toggle').addEventListener('change', (e) => send({ type: 'set', loud: e.target.checked }));
 
-// Timing fine-tune slider, shared by host and listener screens.
+// Timing by hand: the same slider on the host and on phones.
+const nudgeUis = [];
+function paintNudge(v) {
+  for (const ui of nudgeUis) {
+    ui.input.value = v;
+    ui.val.textContent = `${v > 0 ? '+' : ''}${Math.round(v)} ms`;
+    paintBar(ui.bar);
+  }
+}
 const tpl = $('#nudge-tpl');
 for (const slot of $$('[data-nudge]')) {
   slot.append(tpl.content.cloneNode(true));
-  const input = slot.querySelector('.nudge');
-  const val = slot.querySelector('.nudge-val');
-  const bar = slot.querySelector('[data-bar]');
-  const show = (v) => (val.textContent = `${v > 0 ? '+' : ''}${v} ms`);
-  const saved = local.get('js.nudge', 0);
-  input.value = saved;
-  show(saved);
-  paintBar(bar);
-  input.addEventListener('input', () => {
-    const v = Number(input.value);
-    show(v);
-    paintBar(bar);
+  const ui = { input: slot.querySelector('.nudge'), val: slot.querySelector('.nudge-val'), bar: slot.querySelector('[data-bar]') };
+  nudgeUis.push(ui);
+  ui.input.addEventListener('input', () => {
+    const v = Number(ui.input.value);
     if (S.scheduler) S.scheduler.nudgeMs = v;
     local.set('js.nudge', v);
+    paintNudge(v);
   });
-  input.addEventListener('change', sendStatus);
+  ui.input.addEventListener('change', () => {
+    retime();
+    sendStatus();
+  });
 }
+paintNudge(local.get('js.nudge', 0));
 for (const bar of $$('[data-bar]')) paintBar(bar);
 
 $('#resume-btn').addEventListener('click', () => {
@@ -1425,6 +1886,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeBigQr();
     closeSheet();
+    closeSync();
   }
 });
 

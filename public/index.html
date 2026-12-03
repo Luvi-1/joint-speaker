@@ -47,7 +47,7 @@
     <button id="resume-host-btn" class="pill pill-dark pill-block" type="button" hidden>Back to party <b></b></button>
     <button id="host-btn" class="pill pill-dark pill-block" type="button">Start a party</button>
 
-    <p id="wifi-hint" class="panel-foot">Use the same Wi-Fi as the host</p>
+    <p id="wifi-hint" class="panel-foot">Use the same Wi-Fi as the host, or the host’s hotspot</p>
   </form>
 </main>
 
@@ -90,6 +90,11 @@
         <div id="live-bars" class="bars" aria-hidden="true"></div>
         <p id="live-silent" class="tiny" hidden>Press play in Spotify</p>
         <p id="live-tip" class="tiny" hidden>Turn this iPhone’s volume down. Everyone else still hears it.</p>
+        <label id="host-speak-row" class="set-row" for="host-speak" hidden>
+          <span>Play on this iPhone too <small class="beta">beta</small></span>
+          <input id="host-speak" class="switch" type="checkbox" role="switch">
+        </label>
+        <p id="host-speak-note" class="tiny" hidden></p>
       </div>
     </div>
 
@@ -132,7 +137,7 @@
 
     <nav class="panel-actions" aria-label="Party actions">
       <button id="show-room" type="button">Invite</button>
-      <button id="beeps-btn" type="button">Test</button>
+      <button id="sync-btn" type="button">Sync<i id="sync-flag" class="flag" hidden></i></button>
       <button id="settings-btn" type="button">Settings</button>
       <button type="button" data-leave>End</button>
     </nav>
@@ -163,7 +168,7 @@
   <p id="now-meta" class="listen-tip">Volume up · Keep screen on</p>
 
   <div class="listen-actions">
-    <button id="timing-btn" class="pill pill-glass" type="button">Timing</button>
+    <button id="timing-btn" class="pill pill-glass" type="button">Sync</button>
     <button class="pill pill-glass" type="button" data-leave>Leave</button>
   </div>
 </main>
@@ -188,8 +193,19 @@
         <input id="delay" type="range" min="300" max="3000" step="100" value="1000">
       </div>
     </div>
-    <div data-nudge></div>
     <button id="settings-close" class="pill pill-white pill-block" type="button">Done</button>
+  </div>
+</div>
+
+<div id="sync" class="overlay" hidden>
+  <div class="panel sheet" role="dialog" aria-modal="true" aria-labelledby="sync-title">
+    <p id="sync-title" class="panel-title">Sync</p>
+    <p id="sync-note" class="sync-note" role="status" aria-live="polite"></p>
+    <ul id="sync-list" class="sync-list" hidden></ul>
+    <button id="autosync-btn" class="pill pill-white pill-block" type="button">Auto-sync</button>
+    <button id="beeps-btn" class="pill pill-dark pill-block host-only" type="button">Play test clicks</button>
+    <div data-nudge></div>
+    <button id="sync-close" class="pill pill-dark pill-block" type="button">Done</button>
   </div>
 </div>
 
@@ -220,9 +236,9 @@
       <span class="bar-fill"></span>
       <span class="bar-label">Timing</span>
       <span class="bar-value nudge-val">0 ms</span>
-      <input class="nudge" type="range" min="-300" max="300" step="5" value="0" aria-label="Timing offset in milliseconds">
+      <input class="nudge" type="range" min="-400" max="400" step="5" value="0" aria-label="Timing offset in milliseconds">
     </div>
-    <p class="tiny">Slide right if this device sounds late</p>
+    <p class="tiny">By hand: slide right if this device sounds late</p>
     <p class="tiny diag"></p>
   </div>
 </template>

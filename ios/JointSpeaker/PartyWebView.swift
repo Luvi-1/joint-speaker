@@ -100,6 +100,7 @@ final class PartyHostView: UIView, WKNavigationDelegate, WKUIDelegate, WKScriptM
 
   func tearDown() {
     webView.configuration.userContentController.removeScriptMessageHandler(forName: "jointSpeaker")
+    Task { await HostSpeaker.shared.set(nil) { _, _ in } }
   }
 
   /// Runs before the page's own code: tells it it's inside the app, and
@@ -113,7 +114,7 @@ final class PartyHostView: UIView, WKNavigationDelegate, WKUIDelegate, WKScriptM
       restore = String(decoding: json, as: UTF8.self)
     }
     return """
-      window.JointSpeakerNative = { platform: 'ios', version: 1 };
+      window.JointSpeakerNative = { platform: 'ios', version: 3 };
       (function () {
         var saved = \(restore);
         try {
@@ -133,22 +134,53 @@ final class PartyHostView: UIView, WKNavigationDelegate, WKUIDelegate, WKScriptM
 
     let room = body["room"] as? String
     let hostKey = body["hostKey"] as? String
+    DebugBoard.shared.log("page -> app: \(type)\(body["on"].map { " on=\($0)" } ?? "")\(room.map { " room=\($0)" } ?? "")")
     let origin = (body["server"] as? String).flatMap(URL.init(string:)) ?? server
     switch type {
     case "host":
       // A party started (or ended) on the page; the broadcast extension reads this.
       if let room, let hostKey {
         PartySession(server: origin, room: room, hostKey: hostKey, savedAt: .now).save()
+        // The party server is this app: keep it running behind Spotify.
+        if server.host == "localhost" { BackgroundKeeper.shared.start() }
       } else {
         PartySession.clear()
+        BackgroundKeeper.shared.stop()
       }
     case "broadcast":
       guard let room, let hostKey else { return }
       PartySession(server: origin, room: room, hostKey: hostKey, savedAt: .now).save()
       showBroadcastSheet()
+    case "speaker":
+      // Experimental: play the party's sound on this iPhone too (HostSpeaker).
+      var target: HostSpeaker.Target?
+      if body["on"] as? Bool == true, let room,
+        let url = PartySession(server: origin, room: room, hostKey: "", savedAt: .now).socketURL
+      {
+        target = HostSpeaker.Target(socketURL: url, room: room)
+      }
+      Task {
+        await HostSpeaker.shared.set(target) { [weak self] status, detail in
+          Task { @MainActor in self?.tellPage(speaker: status, detail: detail) }
+        }
+      }
+    case "sync":
+      // Auto-sync, with this iPhone's microphone doing the listening.
+      Task { await HostSpeaker.shared.startSync() }
     default:
       break
     }
+  }
+
+  /// Tells the party page how this iPhone's own speaker is doing.
+  private func tellPage(speaker status: HostSpeaker.Status, detail: String?) {
+    DebugBoard.shared.log("app -> page: speaker \(status.rawValue) \(detail ?? "")")
+    let payload: [String: Any] = ["status": status.rawValue, "detail": detail ?? ""]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    let json = String(decoding: data, as: UTF8.self)
+    webView.evaluateJavaScript(
+      "window.JointSpeakerNative && window.JointSpeakerNative.onSpeaker && window.JointSpeakerNative.onSpeaker(\(json))",
+      completionHandler: nil)
   }
 
   /// Opens iOS's "Screen Broadcast" sheet with Joint Speaker already chosen.
@@ -183,6 +215,16 @@ final class PartyHostView: UIView, WKNavigationDelegate, WKUIDelegate, WKScriptM
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     webView.reload()
+  }
+
+  // MARK: Microphone (Auto-sync listens for a few seconds)
+
+  func webView(
+    _ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo,
+    type: WKMediaCaptureType
+  ) async -> WKPermissionDecision {
+    // iOS has already asked the person on the app's behalf; don't ask twice.
+    origin.host == server.host && frame.isMainFrame && type == .microphone ? .grant : .deny
   }
 
   // MARK: Dialogs (the page asks "End the party?")

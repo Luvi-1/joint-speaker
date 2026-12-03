@@ -16,6 +16,26 @@ export const LIVE_HEADER_BYTES = 24;
 /** Sound must be queued at least this far ahead (seconds) or it's dropped. */
 const SCHEDULE_MARGIN = 0.02;
 
+/**
+ * The party's delay at server time T, from the shared plan (see planDelay in
+ * hub.cjs): { v: delay in ms, slope: how fast it is changing, ms per ms }.
+ */
+export function planAt(plan, T, fallback) {
+  const points = plan && plan.points;
+  if (!points || !points.length) return { v: fallback, slope: 0 };
+  if (T <= points[0].at) return { v: points[0].v, slope: 0 };
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    if (T <= b.at) {
+      if (b.at <= a.at) return { v: b.v, slope: 0 };
+      const slope = (b.v - a.v) / (b.at - a.at);
+      return { v: a.v + slope * (T - a.at), slope };
+    }
+  }
+  return { v: points[points.length - 1].v, slope: 0 };
+}
+
 // ------------------------------------------------------------------- Clock
 
 export class Clock {
@@ -43,7 +63,7 @@ export class Clock {
     if (!(rtt >= 0 && rtt < 5000)) return;
     this.samples.push({ rtt, off: serverTs - (t0 + t1) / 2, at: t1 });
     const cutoff = t1 - 40000;
-    this.samples = this.samples.filter((s) => s.at >= cutoff).slice(-40);
+    this.samples = this.samples.filter((s) => s.at >= cutoff).slice(-80);
 
     // The lowest-RTT pings had the least queuing delay, so their midpoint
     // estimate is the most accurate. Average the best quarter.
@@ -96,10 +116,22 @@ export class Scheduler {
   }
 
   /**
-   * Queue an AudioBuffer whose first sample should be heard at serverMs.
-   * Returns false if it arrived too late to play.
+   * The earliest server time this device can still make heard, leaving
+   * `lead` seconds to queue it. A phone that plays early to make up for a slow
+   * speaker (a large timing offset) needs more warning than "now".
    */
-  push(buffer, serverMs) {
+  earliestServerMs(lead = 0.15) {
+    const now = this.clock.now();
+    return now + (this.ctx.currentTime + lead - this.serverToCtx(now)) * 1000;
+  }
+
+  /**
+   * Queue an AudioBuffer whose first sample should be heard at serverMs.
+   * `slope` is how fast the party's delay is changing right now (ms per ms):
+   * the sound plays that much slower or faster, exactly as every other phone
+   * does. Returns false if it arrived too late to play.
+   */
+  push(buffer, serverMs, slope = 0) {
     const ctx = this.ctx;
     const ideal = this.serverToCtx(serverMs);
     if (this.nextTime === null) {
@@ -120,8 +152,9 @@ export class Scheduler {
     }
     this.errEma += (err - this.errEma) * 0.12;
     this.stats.err = this.errEma * 1000;
-    // Correct roughly half the error per second, never more than ±0.3% speed.
-    const rate = 1 + clamp(this.errEma * 0.5, -0.003, 0.003);
+    // Follow the shared delay plan exactly, and correct roughly half of any
+    // other error per second, never more than ±0.3% speed.
+    const rate = (1 - slope) * (1 + clamp(this.errEma * 0.5, -0.003, 0.003));
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -146,6 +179,20 @@ export class Scheduler {
     if (!when) this.active.clear();
     this.nextTime = null;
     this.errEma = 0;
+  }
+
+  /**
+   * Plays one buffer so it's heard at serverMs, straight to `dest`.
+   * Returns false if that moment has already passed.
+   */
+  playAt(buffer, serverMs, dest) {
+    const when = this.serverToCtx(serverMs);
+    if (when < this.ctx.currentTime + 0.01) return false;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(dest);
+    src.start(when);
+    return true;
   }
 
   /** Short clicks on every phone at the same moments — for checking sync by ear. */
@@ -296,6 +343,7 @@ export class LiveReceiver {
   constructor(scheduler) {
     this.scheduler = scheduler;
     this.delay = 1000;
+    this.plan = null; // the party's shared delay plan
     this.lastSeq = null;
     this.level = 0;
     this.needs = []; // { at, ms }: per-second worst case of how much delay packets needed
@@ -348,7 +396,10 @@ export class LiveReceiver {
       const out = buf.getChannelData(c);
       for (let i = 0, j = c; i < frames; i++, j += ch) out[i] = pcm[j] / 32768;
     }
-    this.scheduler.push(buf, t + this.delay);
+    // When is this heard? The delay itself depends on when, so ask twice.
+    const first = planAt(this.plan, t + this.delay, this.delay);
+    const at = planAt(this.plan, t + first.v, this.delay);
+    this.scheduler.push(buf, t + at.v, at.slope);
   }
 }
 
@@ -412,6 +463,13 @@ export class FilePlayer {
     this.scheduler.stopAll(when);
   }
 
+  /** Drop what's queued and aim again — after this device's timing changed. */
+  retime() {
+    this.scheduler.stopAll();
+    this.pos = null;
+    if (this.timer) this.tick();
+  }
+
   tick() {
     const pb = this.playback;
     const b = this.buffer;
@@ -419,7 +477,7 @@ export class FilePlayer {
     if (!pb || !pb.playing || !b || !this.clock.synced) return;
     const sr = b.sampleRate;
     if (this.pos === null) {
-      const t = Math.max(pb.offset, this.positionAt(this.clock.now() + 150));
+      const t = Math.max(pb.offset, this.positionAt(sch.earliestServerMs()));
       this.pos = Math.round(t * sr);
     }
     const chunk = Math.round(FILE_CHUNK_SECONDS * sr);
@@ -471,7 +529,8 @@ function silentWavUrl() {
 
 /**
  * iPhone sound rules for this page: 'playback' plays even in silent mode and
- * pauses other apps; 'ambient' plays quietly alongside them (Spotify).
+ * pauses other apps; 'ambient' plays quietly alongside them (Spotify);
+ * 'play-and-record' also lets the microphone listen (Auto-sync).
  */
 export function setSessionType(type) {
   try {

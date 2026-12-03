@@ -36,6 +36,7 @@ actor LiveSender {
   private var welcomed = false
   private var clock = ServerClock()
   private var packer = Packetizer()
+  private var leveler = Leveler()
   private var failures = 0
   private var refusals = 0
   private var levelPeak: Float = 0
@@ -157,9 +158,11 @@ actor LiveSender {
 
   // MARK: Sound
 
-  private func send(_ chunk: PCMChunk) async {
+  private func send(_ captured: PCMChunk) async {
+    var chunk = captured
+    leveler.process(&chunk, now: CACurrentMediaTime())
     levelPeak = max(levelPeak, chunk.peak)
-    capture.add(chunk, now: CACurrentMediaTime())
+    capture.add(chunk, rawPeak: captured.peak, gain: leveler.gainNow, now: CACurrentMediaTime())
     guard welcomed, let socket else { return }
     for packet in packer.add(chunk, offset: clock.isSynced ? clock.offset : nil) {
       do {
@@ -215,6 +218,10 @@ actor LiveSender {
     let chunks: Int
     /// Longest wait between two chunks (ms).
     let gapMs: Double
+    /// Loudest sample as iOS handed it over (0...1), before any levelling,
+    /// and the gain the leveller then applied.
+    let rawPeak: Double
+    let gain: Double
   }
 
   private struct CaptureWindow {
@@ -225,8 +232,12 @@ actor LiveSender {
     private var chunks = 0
     private var gapMs = 0.0
     private var lastAt = 0.0
+    private var rawPeak: Float = 0
+    private var gain: Float = 1
 
-    mutating func add(_ chunk: PCMChunk, now: Double) {
+    mutating func add(_ chunk: PCMChunk, rawPeak: Float, gain: Float, now: Double) {
+      self.rawPeak = max(self.rawPeak, rawPeak)
+      self.gain = gain
       let age = (now - chunk.hostTime) * 1000
       minMs = min(minMs, age)
       maxMs = max(maxMs, age)
@@ -241,7 +252,9 @@ actor LiveSender {
     mutating func take() -> CaptureStats? {
       defer { self = CaptureWindow(lastAt: lastAt) }
       guard chunks > 0 else { return nil }
-      return CaptureStats(minMs: minMs, maxMs: maxMs, frames: frames, rate: rate, chunks: chunks, gapMs: gapMs)
+      return CaptureStats(
+        minMs: minMs, maxMs: maxMs, frames: frames, rate: rate, chunks: chunks, gapMs: gapMs,
+        rawPeak: Double(rawPeak), gain: Double(gain))
     }
 
     init(lastAt: Double = 0) { self.lastAt = lastAt }

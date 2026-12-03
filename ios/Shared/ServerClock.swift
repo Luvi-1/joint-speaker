@@ -2,8 +2,10 @@ import QuartzCore
 
 /// This iPhone's estimate of the server's clock, NTP-style — the same method
 /// the web app uses (public/audio.js `Clock`), so every device agrees.
-struct ServerClock {
-  private struct Sample {
+/// Used by the broadcast extension (to stamp the sound it sends) and by the
+/// app (to play the party's sound on this iPhone at the right moment).
+nonisolated struct ServerClock: Sendable {
+  private struct Sample: Sendable {
     var rtt: Double
     var offset: Double
     var at: Double
@@ -14,6 +16,9 @@ struct ServerClock {
   private(set) var offset: Double?
 
   var isSynced: Bool { offset != nil && samples.count >= 3 }
+
+  /// The fastest recent round trip to the server, in milliseconds.
+  var rtt: Double? { samples.map(\.rtt).min() }
 
   /// Local milliseconds on the host clock (the one ReplayKit stamps audio with).
   static func localMs() -> Double { CACurrentMediaTime() * 1000 }

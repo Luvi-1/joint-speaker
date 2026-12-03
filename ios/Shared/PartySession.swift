@@ -44,3 +44,22 @@ nonisolated struct PartySession: Codable, Equatable, Sendable {
     return UserDefaults(suiteName: group)
   }
 }
+
+/// Whether this iPhone is also playing the party's sound (the experimental
+/// "Play on this iPhone too" switch). The app sets it; the broadcast extension
+/// reads it, because iOS may then hand it Spotify's sound much quieter.
+nonisolated enum HostSpeakerFlag {
+  private static let key = "hostSpeakerOn"
+
+  static var isOn: Bool {
+    get { store?.bool(forKey: key) ?? false }
+    set { store?.set(newValue, forKey: key) }
+  }
+
+  private static var store: UserDefaults? {
+    guard let group = Bundle.main.object(forInfoDictionaryKey: "JSAppGroup") as? String, !group.isEmpty else {
+      return nil
+    }
+    return UserDefaults(suiteName: group)
+  }
+}

@@ -484,6 +484,15 @@ button, input { font: inherit; color: inherit; }
 }
 .sheet { width: min(100%, 360px); gap: 14px; padding: 22px 20px 20px; }
 .set-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 46px; padding: 0 4px 0 14px; border-radius: 14px; background: rgba(255, 255, 255, 0.06); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1); cursor: pointer; text-align: left; }
+.sync-note { font-size: 13.5px; line-height: 1.45; color: var(--white-60); text-align: left; text-wrap: pretty; }
+.sync-note.good { color: #fff; }
+.sync-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; border-radius: 14px; overflow: hidden; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1); max-height: 30dvh; overflow-y: auto; }
+.sync-list li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 14px; background: rgba(255, 255, 255, 0.06); font-size: 13px; text-align: left; }
+.sync-list li span:last-child { color: var(--white-60); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sync-list li.miss span:last-child { color: var(--warn); }
+.flag { display: inline-block; width: 6px; height: 6px; margin: 0 0 6px 3px; border-radius: 50%; background: var(--warn); }
+.flag[hidden] { display: none; }
+.beta { margin-left: 6px; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--white-45); }
 .nudge-wrap { display: grid; gap: 6px; }
 .nudge-wrap .tiny { text-align: left; padding-left: 4px; }
 .diag { font-size: 10.5px; color: rgba(255, 255, 255, 0.35); font-variant-numeric: tabular-nums; }

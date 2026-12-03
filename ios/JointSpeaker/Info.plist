@@ -6,6 +6,12 @@
 	<string>group.$(JS_BUNDLE_PREFIX).jointspeaker</string>
 	<key>JSServerHost</key>
 	<string>$(JS_SERVER_HOST)</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_jointspeaker._tcp</string>
+	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Joint Speaker listens for a few seconds to line up every phone's timing, and needs the microphone switched on to play on this iPhone while it streams. Nothing you say is recorded or sent anywhere.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
